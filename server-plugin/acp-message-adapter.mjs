@@ -293,6 +293,35 @@ export const buildAcpPromptBlocks = ({ entries, leadingSystem = [], trailingSyst
     return [{ type: 'text', text: combinedText }, ...blocks];
 };
 
+const collectSystemNoteHashes = ({ entries = [], trailingNotes = [] }) => {
+    const hashes = new Set();
+    for (const entry of entries) {
+        if (!Array.isArray(entry?.precedingSystemNotes)) continue;
+        for (const note of entry.precedingSystemNotes) {
+            const clean = trimNormalized(note);
+            if (clean) hashes.add(sha256(clean));
+        }
+    }
+    for (const note of trailingNotes) {
+        const clean = trimNormalized(note);
+        if (clean) hashes.add(sha256(clean));
+    }
+    return hashes;
+};
+
+const takeUnseenSystemNotes = (notes, seenHashes) => {
+    const out = [];
+    for (const note of (Array.isArray(notes) ? notes : [])) {
+        const clean = trimNormalized(note);
+        if (!clean) continue;
+        const digest = sha256(clean);
+        if (seenHashes.has(digest)) continue;
+        seenHashes.add(digest);
+        out.push(clean);
+    }
+    return out;
+};
+
 export const planAcpTurn = ({ messages, previousSession = null, resetSession = false }) => {
     const parsed = splitChatMessages(messages);
     const { leadingSystem, dialogueEntries, trailingSystemNotes, systemPrompt, systemHash } = parsed;
@@ -309,10 +338,15 @@ export const planAcpTurn = ({ messages, previousSession = null, resetSession = f
     );
 
     if (canReuse) {
-        const deltaEntries = dialogueEntries.slice(previousSession.confirmedPrefixCount);
+        const sentSystemNoteHashes = new Set(previousSession.sentSystemNoteHashes || []);
+        const deltaEntries = dialogueEntries.slice(previousSession.confirmedPrefixCount).map((entry) => ({
+            ...entry,
+            precedingSystemNotes: takeUnseenSystemNotes(entry.precedingSystemNotes, sentSystemNoteHashes)
+        }));
+        const incrementalTrailingNotes = takeUnseenSystemNotes(trailingSystemNotes, sentSystemNoteHashes);
         const promptBlocks = buildAcpPromptBlocks({
             entries: deltaEntries,
-            trailingSystemNotes,
+            trailingSystemNotes: incrementalTrailingNotes,
             incremental: true
         });
         return {
@@ -323,10 +357,15 @@ export const planAcpTurn = ({ messages, previousSession = null, resetSession = f
             systemHash,
             promptBlocks,
             dialogueEntries,
+            sentSystemNoteHashes,
             inputEntryCount: dialogueEntries.length
         };
     }
 
+    const sentSystemNoteHashes = collectSystemNoteHashes({
+        entries: dialogueEntries,
+        trailingNotes: trailingSystemNotes
+    });
     const promptBlocks = buildAcpPromptBlocks({
         entries: dialogueEntries,
         leadingSystem,
@@ -341,6 +380,7 @@ export const planAcpTurn = ({ messages, previousSession = null, resetSession = f
         systemHash,
         promptBlocks,
         dialogueEntries,
+        sentSystemNoteHashes,
         inputEntryCount: dialogueEntries.length
     };
 };

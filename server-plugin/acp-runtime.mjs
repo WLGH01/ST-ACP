@@ -1148,9 +1148,6 @@ export class AcpRuntimeBridge {
                     thoughtLevel: activeThoughtLevel,
                     confirmedPrefixCount: existing?.confirmedPrefixCount || 0,
                     confirmedPrefixHash: existing?.confirmedPrefixHash || '',
-                    sentSystemNoteHashes: existing?.sentSystemNoteHashes instanceof Set
-                        ? new Set(existing.sentSystemNoteHashes)
-                        : new Set(existing?.sentSystemNoteHashes || []),
                     updatedAt: Date.now(),
                     busy: true
                 };
@@ -1324,9 +1321,6 @@ export class AcpRuntimeBridge {
                         });
                         sessionEntry.confirmedPrefixCount = nextPrefix.confirmedPrefixCount;
                         sessionEntry.confirmedPrefixHash = nextPrefix.confirmedPrefixHash;
-                        sessionEntry.sentSystemNoteHashes = currentPlan.sentSystemNoteHashes instanceof Set
-                            ? currentPlan.sentSystemNoteHashes
-                            : new Set(currentPlan.sentSystemNoteHashes || []);
                         sessionEntry.updatedAt = Date.now();
                         sessionEntry.busy = false;
                     }

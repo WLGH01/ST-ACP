@@ -21,7 +21,6 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import plugin from '../server-plugin/index.mjs';
-import { computeNextConfirmedPrefix, planAcpTurn } from '../server-plugin/acp-message-adapter.mjs';
 import { AcpRuntimeBridge } from '../server-plugin/acp-runtime.mjs';
 import {
     ACP_SENTINEL_URL,
@@ -110,9 +109,7 @@ const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'st-acp-test-'));
 const mockAcpScript = path.join(tmpDir, 'mock-acp.mjs');
 const mockLoginScript = path.join(tmpDir, 'mock-login.mjs');
 const usageCounterFile = path.join(tmpDir, 'usage-count.txt');
-const promptLogFile = path.join(tmpDir, 'prompt-log.jsonl');
 await fs.writeFile(usageCounterFile, '0', 'utf8');
-await fs.writeFile(promptLogFile, '', 'utf8');
 
 await fs.writeFile(mockAcpScript, `
 import fs from 'node:fs';
@@ -122,7 +119,6 @@ import readline from 'node:readline';
 const home = process.env.HOME || process.env.USERPROFILE || '';
 const flagFile = path.join(home, '.gemini', 'mock-authed');
 const usageCounterFile = ${JSON.stringify(usageCounterFile)};
-const promptLogFile = ${JSON.stringify(promptLogFile)};
 
 if (process.argv.includes('usage') && process.argv.includes('--json')) {
     const count = Number(fs.readFileSync(usageCounterFile, 'utf8')) + 1;
@@ -222,7 +218,6 @@ rl.on('line', (line) => {
     if (msg.method === 'session/prompt') {
         const sid = msg.params.sessionId;
         const promptText = String(msg.params.prompt?.[0]?.text || '');
-        fs.appendFileSync(promptLogFile, JSON.stringify({ sid, promptText }) + '\\n', 'utf8');
         if (promptText.includes('SLOW_CANCEL_TEST')) {
             send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { text: '思考中...' } } } });
             activeTimer = {
@@ -579,203 +574,6 @@ try {
             aborted = error?.name === 'AbortError';
         }
         assert.equal(aborted, true);
-    });
-
-    console.log('\n[4] 尾注跨轮指纹去重与增量缓存优化');
-    check('planAcpTurn 复用会话时跳过已发送静态尾注/深度注入，保留动态尾注与新增绿灯词条', () => {
-        const leadingSys = { role: 'system', content: '前置系统人设' };
-        const staticRule = { role: 'system', content: '静态后置规则：字数要求与格式纪律' };
-        const depthRule = { role: 'system', content: '静态Depth1作者注释' };
-        const greenLore = { role: 'system', content: '绿灯分流世界书：黑龙王城档案' };
-
-        // Turn 1: fresh（包含前置人设、Depth1注入、静态后置规则与动态骰池）
-        const p1 = planAcpTurn({
-            messages: [
-                leadingSys,
-                { role: 'user', content: '开场白' },
-                { role: 'assistant', content: '欢迎来到黑龙王城。' },
-                depthRule,
-                { role: 'user', content: '第一句问候' },
-                staticRule,
-                { role: 'system', content: 'R1=11\n<USER_INPUT>第一句问候</USER_INPUT>' }
-            ]
-        });
-        assert.equal(p1.mode, 'fresh');
-        assert.ok(p1.promptBlocks[0].text.includes('静态后置规则：字数要求与格式纪律'));
-        assert.ok(p1.promptBlocks[0].text.includes('静态Depth1作者注释'));
-        assert.ok(p1.promptBlocks[0].text.includes('R1=11'));
-
-        const next1 = computeNextConfirmedPrefix({
-            dialogueEntries: p1.dialogueEntries,
-            assistantText: '第一句回复'
-        });
-        const sess1 = {
-            sessionId: 'sess-dedup',
-            systemHash: p1.systemHash,
-            confirmedPrefixCount: next1.confirmedPrefixCount,
-            confirmedPrefixHash: next1.confirmedPrefixHash,
-            sentSystemNoteHashes: p1.sentSystemNoteHashes
-        };
-
-        // Turn 2: reuse — 静态后置规则和 Depth1 不应重复发送，动态 Roll 应保留
-        const p2 = planAcpTurn({
-            messages: [
-                leadingSys,
-                { role: 'user', content: '开场白' },
-                { role: 'assistant', content: '欢迎来到黑龙王城。' },
-                { role: 'user', content: '第一句问候' },
-                { role: 'assistant', content: '第一句回复' },
-                depthRule,
-                { role: 'user', content: '第二句探索' },
-                staticRule,
-                { role: 'system', content: 'R1=42\n<USER_INPUT>第二句探索</USER_INPUT>' }
-            ],
-            previousSession: sess1
-        });
-        assert.equal(p2.mode, 'reuse');
-        assert.ok(!p2.promptBlocks[0].text.includes('静态后置规则：字数要求与格式纪律'));
-        assert.ok(!p2.promptBlocks[0].text.includes('静态Depth1作者注释'));
-        assert.ok(p2.promptBlocks[0].text.includes('第二句探索'));
-        assert.ok(p2.promptBlocks[0].text.includes('R1=42'));
-
-        // Turn 3: reuse — 激活新的绿灯分流世界书后应发出；Turn 4 保持激活则不再重复
-        const next2 = computeNextConfirmedPrefix({
-            dialogueEntries: p2.dialogueEntries,
-            assistantText: '第二句回复'
-        });
-        const sess2 = {
-            sessionId: 'sess-dedup',
-            systemHash: p2.systemHash,
-            confirmedPrefixCount: next2.confirmedPrefixCount,
-            confirmedPrefixHash: next2.confirmedPrefixHash,
-            sentSystemNoteHashes: p2.sentSystemNoteHashes
-        };
-        const p3 = planAcpTurn({
-            messages: [
-                leadingSys,
-                { role: 'user', content: '开场白' },
-                { role: 'assistant', content: '欢迎来到黑龙王城。' },
-                { role: 'user', content: '第一句问候' },
-                { role: 'assistant', content: '第一句回复' },
-                { role: 'user', content: '第二句探索' },
-                { role: 'assistant', content: '第二句回复' },
-                { role: 'user', content: '前往黑龙王城' },
-                staticRule,
-                greenLore,
-                { role: 'system', content: 'R1=77\n<USER_INPUT>前往黑龙王城</USER_INPUT>' }
-            ],
-            previousSession: sess2
-        });
-        assert.equal(p3.mode, 'reuse');
-        assert.ok(!p3.promptBlocks[0].text.includes('静态后置规则：字数要求与格式纪律'));
-        assert.ok(p3.promptBlocks[0].text.includes('绿灯分流世界书：黑龙王城档案'));
-        assert.ok(p3.promptBlocks[0].text.includes('R1=77'));
-
-        const next3 = computeNextConfirmedPrefix({
-            dialogueEntries: p3.dialogueEntries,
-            assistantText: '第三句回复'
-        });
-        const p4 = planAcpTurn({
-            messages: [
-                leadingSys,
-                { role: 'user', content: '开场白' },
-                { role: 'assistant', content: '欢迎来到黑龙王城。' },
-                { role: 'user', content: '第一句问候' },
-                { role: 'assistant', content: '第一句回复' },
-                { role: 'user', content: '第二句探索' },
-                { role: 'assistant', content: '第二句回复' },
-                { role: 'user', content: '前往黑龙王城' },
-                { role: 'assistant', content: '第三句回复' },
-                { role: 'user', content: '继续前进' },
-                staticRule,
-                greenLore,
-                { role: 'system', content: 'R1=88\n<USER_INPUT>继续前进</USER_INPUT>' }
-            ],
-            previousSession: {
-                sessionId: 'sess-dedup',
-                systemHash: p3.systemHash,
-                confirmedPrefixCount: next3.confirmedPrefixCount,
-                confirmedPrefixHash: next3.confirmedPrefixHash,
-                sentSystemNoteHashes: p3.sentSystemNoteHashes
-            }
-        });
-        assert.equal(p4.mode, 'reuse');
-        assert.ok(!p4.promptBlocks[0].text.includes('绿灯分流世界书：黑龙王城档案'));
-        assert.ok(!p4.promptBlocks[0].text.includes('静态后置规则：字数要求与格式纪律'));
-        assert.ok(p4.promptBlocks[0].text.includes('R1=88'));
-
-        // resetSession 时全量重新下发
-        const pReset = planAcpTurn({
-            messages: [
-                leadingSys,
-                { role: 'user', content: '继续' },
-                staticRule
-            ],
-            previousSession: sess2,
-            resetSession: true
-        });
-        assert.equal(pReset.mode, 'fresh');
-        assert.ok(pReset.promptBlocks[0].text.includes('静态后置规则：字数要求与格式纪律'));
-    });
-
-    await checkAsync('端到端会话复用：第二轮通过 ACP 发往底层的 prompt 不再重复发送静态后置规则', async () => {
-        await fs.writeFile(promptLogFile, '', 'utf8');
-        const staticPost = 'E2E静态后置铁律：禁止重复输出。';
-        const dedupEvents = [];
-        const e2eFetch = createStAcpFetchInterceptor({
-            originalFetch: baseFetch,
-            getSettings: () => ({ allowQuietTasks: false, defaultReasoningEffort: 'high' }),
-            getConversationKey: () => 'char::99::chat-dedup',
-            onSessionEvent: (ev) => dedupEvents.push(ev)
-        });
-
-        await (await e2eFetch('/api/backends/chat-completions/generate', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                chat_completion_source: 'custom',
-                custom_url: ACP_SENTINEL_URL,
-                model: 'gemini-4-neon-high',
-                stream: false,
-                char_name: '老板娘',
-                messages: [
-                    { role: 'system', content: '你是酒馆老板娘。' },
-                    { role: 'user', content: '第一杯酒。' },
-                    { role: 'system', content: staticPost },
-                    { role: 'system', content: 'D100=12' }
-                ]
-            })
-        })).json();
-
-        await (await e2eFetch('/api/backends/chat-completions/generate', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                chat_completion_source: 'custom',
-                custom_url: ACP_SENTINEL_URL,
-                model: 'gemini-4-neon-high',
-                stream: false,
-                char_name: '老板娘',
-                messages: [
-                    { role: 'system', content: '你是酒馆老板娘。' },
-                    { role: 'user', content: '第一杯酒。' },
-                    { role: 'assistant', name: '老板娘', content: '你好，旅人！欢迎来到酒馆。' },
-                    { role: 'user', content: '第二杯酒。' },
-                    { role: 'system', content: staticPost },
-                    { role: 'system', content: 'D100=89' }
-                ]
-            })
-        })).json();
-
-        assert.equal(dedupEvents[0].reused, false);
-        assert.equal(dedupEvents[1].reused, true);
-        const rawLines = (await fs.readFile(promptLogFile, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
-        assert.equal(rawLines.length, 2);
-        assert.ok(rawLines[0].promptText.includes(staticPost), '第 1 轮应包含静态后置规则');
-        assert.ok(rawLines[0].promptText.includes('D100=12'));
-        assert.ok(!rawLines[1].promptText.includes(staticPost), '第 2 轮复用会话时不应重复发送静态后置规则');
-        assert.ok(rawLines[1].promptText.includes('第二杯酒。'));
-        assert.ok(rawLines[1].promptText.includes('D100=89'));
     });
 } finally {
     await plugin.exit();

@@ -1,0 +1,203 @@
+/* Google Antigravity ACP Extension Styles (SillyTavern native theme compatible) */
+
+.st-acp-card {
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.16));
+    border-radius: 10px;
+    padding: 10px 12px;
+    margin: 8px 0;
+    background: var(--SmartThemeBlurTintColor, rgba(0, 0, 0, 0.22));
+    font-size: 0.9em;
+}
+
+.st-acp-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+.st-acp-title-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+
+.st-acp-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.8em;
+    font-weight: 600;
+    border: 1px solid transparent;
+}
+
+.st-acp-badge.ready {
+    background: rgba(16, 185, 129, 0.18);
+    color: #34d399;
+    border-color: rgba(16, 185, 129, 0.4);
+}
+
+.st-acp-badge.warn {
+    background: rgba(245, 158, 11, 0.18);
+    color: #fbbf24;
+    border-color: rgba(245, 158, 11, 0.4);
+}
+
+.st-acp-badge.error {
+    background: rgba(239, 68, 68, 0.18);
+    color: #f87171;
+    border-color: rgba(239, 68, 68, 0.4);
+}
+
+.st-acp-badge.tier {
+    background: rgba(20, 184, 166, 0.15);
+    color: #2dd4bf;
+    border-color: rgba(20, 184, 166, 0.35);
+}
+
+.st-acp-meta {
+    opacity: 0.78;
+    font-size: 0.84em;
+    line-height: 1.45;
+    margin-bottom: 8px;
+}
+
+.st-acp-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    margin: 6px 0;
+}
+
+.st-acp-actions .menu_button {
+    width: auto !important;
+    margin: 0;
+    padding: 5px 10px;
+    font-size: 0.86em;
+    white-space: nowrap;
+}
+
+.st-acp-actions select.text_pole {
+    width: auto;
+    min-width: 170px;
+    max-width: 100%;
+    margin: 0;
+}
+
+.st-acp-error-box {
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    background: rgba(245, 158, 11, 0.12);
+    color: #fcd34d;
+    border-radius: 8px;
+    padding: 7px 10px;
+    margin: 6px 0;
+    font-size: 0.85em;
+    line-height: 1.45;
+}
+
+.st-acp-login-box {
+    border: 1px solid rgba(20, 184, 166, 0.55);
+    background: rgba(20, 184, 166, 0.08);
+    border-radius: 8px;
+    padding: 10px;
+    margin: 8px 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.st-acp-login-box .st-acp-code-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+}
+
+.st-acp-login-box input.text_pole {
+    flex: 1;
+    margin: 0;
+    font-family: monospace;
+    font-size: 0.85em;
+}
+
+.st-acp-quota-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 6px;
+    margin: 6px 0;
+}
+
+.st-acp-quota-card {
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.14));
+    border-radius: 8px;
+    padding: 6px 9px;
+    background: rgba(0, 0, 0, 0.14);
+    font-size: 0.82em;
+}
+
+.st-acp-quota-title {
+    font-weight: 600;
+    margin-bottom: 4px;
+}
+
+.st-acp-quota-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    opacity: 0.9;
+}
+
+.st-acp-quota-pct {
+    font-family: monospace;
+    font-weight: 700;
+    color: #2dd4bf;
+}
+
+.st-acp-quota-note {
+    font-size: 0.78em;
+    opacity: 0.68;
+    margin-top: 2px;
+}
+
+.st-acp-toggle-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin-top: 8px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.12);
+    cursor: pointer;
+    font-size: 0.84em;
+    line-height: 1.4;
+}
+
+.st-acp-toggle-row input[type="checkbox"] {
+    margin-top: 2px;
+}
+
+.st-acp-quick-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 6px 0;
+    padding: 6px 9px;
+    border-radius: 8px;
+    border: 1px dashed rgba(20, 184, 166, 0.45);
+    background: rgba(20, 184, 166, 0.06);
+    font-size: 0.84em;
+}
+
+.st-acp-quick-bar .menu_button {
+    width: auto !important;
+    margin: 0;
+    padding: 4px 10px;
+    white-space: nowrap;
+}

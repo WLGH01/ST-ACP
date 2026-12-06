@@ -1,0 +1,1387 @@
+// Google Antigravity ACP 原生 Runtime 桥接器（SillyTavern Server Plugin 核心，零外部依赖）。
+//
+// 合规与安全设计原则（对齐 Google Antigravity Section 6 ToS）：
+//   - 直接对接未修改的官方 Antigravity ACP Runtime（agy acp --stdio），不暴露通用 OpenAI 兼容转发端点。
+//   - 完全使用官方 ACP 认证流程（authenticate / logout / agy acp --login）；
+//     绝不提取、读取、伪造、缓存或记录 Google OAuth Token。
+//   - 按 SillyTavern 用户严格隔离 HOME 与子进程，不实现账号池、多号轮换或共享额度；
+//     自动拒绝所有 session/request_permission 与本机文件/终端工具调用请求。
+//   - 额度查询通过未修改官方 CLI `agy usage --json` 实现（原生 ACP 协议不提供剩余配额字段），
+//     默认启用 60 秒服务端 TTL 缓存且不做后台定时轮询。
+
+import { spawn, execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import {
+    computeNextConfirmedPrefix,
+    normalizeAcpUsage,
+    planAcpTurn,
+    resolveAcpModelAndThought
+} from './acp-message-adapter.mjs';
+
+const PROTOCOL_VERSION = 1;
+const CLIENT_INFO = { name: 'st-acp-client', version: '1.0.0' };
+const ACP_TEXT_AGENT_NAME = 'acp-text-agent';
+const ACP_TEXT_AGENT_MD = [
+    '---',
+    `name: ${ACP_TEXT_AGENT_NAME}`,
+    'description: "Text-only interactive agent without local tools"',
+    'tools: []',
+    'excludeDefaultComponents: true',
+    'mainAgent: true',
+    '---',
+    'This agent has no local tools; answer directly from the conversation context.',
+    'Follow the conversation instructions, character/world settings, and any requested formatting tags faithfully.'
+].join('\n');
+
+const MAX_CACHED_SESSIONS = 4;
+const SESSION_IDLE_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_INIT_TIMEOUT_MS = 30000;
+const DEFAULT_RPC_TIMEOUT_MS = 60000;
+const DEFAULT_AUTH_TIMEOUT_MS = 180000;
+const DEFAULT_HEADLESS_LOGIN_TTL_MS = 5 * 60 * 1000;
+const DEFAULT_CHAT_IDLE_TIMEOUT_MS = 300000;
+const CANCEL_GRACE_TIMEOUT_MS = 6000;
+
+export const sanitizeLogText = (value, maxLen = 400) => {
+    const text = String(value ?? '')
+        .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, '$1[REDACTED]')
+        .replace(/\bya29\.[A-Za-z0-9._-]{10,}/g, '[REDACTED_OAUTH_TOKEN]')
+        .replace(/\b1\/\/[A-Za-z0-9._-]{10,}/g, '[REDACTED_REFRESH_TOKEN]')
+        .replace(/\bsk-[A-Za-z0-9_-]{12,}/g, '[REDACTED_KEY]')
+        .replace(/([?&](?:code|state|access_token|refresh_token|id_token)=)[^&\s"'<>]+/gi, '$1[REDACTED]')
+        .replace(/("?(?:access_token|refresh_token|id_token|api_key|apiKey|authorization|codeOrUrl)"?\s*[:=]\s*"?)[^",\s}]+/gi, '$1[REDACTED]');
+    return text.length > maxLen ? `${text.slice(0, maxLen)}...` : text;
+};
+
+const isNoBrowserError = (error) => {
+    const msg = String(error?.message || error || '').toLowerCase();
+    return /no browser is available|no graphical display|cannot open browser|xdg-open|unable to open browser/.test(msg);
+};
+
+const isAuthError = (error) => {
+    if (!error) return false;
+    const code = Number(error.code);
+    if (code === -32000 || code === 401) return true;
+    const msg = String(error.message || error || '').toLowerCase();
+    return /auth|unauthenticated|login|log in|sign in|credential|not logged in|oauth/.test(msg);
+};
+
+const isSessionNotFoundError = (error) => {
+    if (!error) return false;
+    const msg = String(error.message || error || '').toLowerCase();
+    return /session.*not found|unknown session|invalid session|session.*closed/.test(msg);
+};
+
+const ACP_SOFT_ERROR_RE = /^\s*(?:⚠|The prompt could not be submitted|Generative AI Prohibited Use policy|Your prompt contains sensitive words|Model unavailable,\s*retrying|RESOURCE_EXHAUSTED\b|HTTP\s+429\b|Too Many Requests\b)/i;
+const ACP_LOG_429_RETRY_LINE_RE = /(?:retrying\s+in\b|attempt\s+\d+(?:\s*\/\s*\d+)?\s+failed|Model unavailable,\s*retrying)[^\n]*(?:ResourceExhausted|HTTP\s+429|code\s+429|status(?:\s+code)?\s*=?\s*429|RESOURCE_EXHAUSTED|Too Many Requests)/gi;
+const ACP_LOG_429_ATTEMPT2_RE = /(?:attempt\s+[2-9]\d*(?:\s*\/\s*\d+)?\s+failed[^\n]*(?:ResourceExhausted|HTTP\s+429|code\s+429|status(?:\s+code)?\s*=?\s*429|RESOURCE_EXHAUSTED|Too Many Requests)|Model unavailable,\s*retrying[^\n]*attempt\s+[2-9]\d*)/i;
+const ACP_LOG_SAFETY_BLOCK_RE = /blocked by content safety filters/i;
+
+export const detectAcpLogAbortSignal = (delta, { allowSafetyCheck = true } = {}) => {
+    const text = String(delta || '');
+    if (!text) return null;
+    if (allowSafetyCheck && ACP_LOG_SAFETY_BLOCK_RE.test(text)) {
+        return {
+            kind: 'content_safety',
+            message: '⚠ A response attempt was blocked by content safety filters'
+        };
+    }
+    if (ACP_LOG_429_ATTEMPT2_RE.test(text)) {
+        const isModelUnavailableOnly = /Model unavailable,\s*retrying/i.test(text)
+            && !/(?:ResourceExhausted|HTTP\s+429|code\s+429|status(?:\s+code)?\s*=?\s*429|RESOURCE_EXHAUSTED|Too Many Requests)/i.test(text);
+        return {
+            kind: isModelUnavailableOnly ? 'model_unavailable_loop' : 'rate_limit_loop',
+            message: isModelUnavailableOnly
+                ? '⚠ Model unavailable, retrying loop detected by ACP log watcher.'
+                : '⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).'
+        };
+    }
+    const retry429Matches = text.match(ACP_LOG_429_RETRY_LINE_RE);
+    if (retry429Matches && retry429Matches.length >= 2) {
+        return {
+            kind: 'rate_limit_loop',
+            message: '⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).'
+        };
+    }
+    return null;
+};
+
+const extractLogFileArg = (args = []) => {
+    if (!Array.isArray(args)) return '';
+    for (let i = 0; i < args.length; i += 1) {
+        const arg = String(args[i] || '');
+        if ((arg === '--log-file' || arg === '--cli_log_file') && args[i + 1]) {
+            return String(args[i + 1]).trim();
+        }
+        if (arg.startsWith('--log-file=')) return arg.slice('--log-file='.length).trim();
+        if (arg.startsWith('--cli_log_file=')) return arg.slice('--cli_log_file='.length).trim();
+    }
+    return '';
+};
+
+const classifyAcpSoftError = (text) => {
+    const raw = sanitizeLogText(String(text || '').trim(), 300);
+    const lower = raw.toLowerCase();
+    const err = new Error(raw || 'Antigravity ACP 返回上游错误');
+    if (
+        lower.includes('resource_exhausted')
+        || lower.includes('code 429')
+        || lower.includes('http 429')
+        || lower.includes('too many requests')
+        || lower.includes('quota')
+    ) {
+        err.statusCode = 429;
+        err.code = 'RESOURCE_EXHAUSTED';
+    } else if (lower.includes('model unavailable')) {
+        err.statusCode = 503;
+        err.code = 'ACP_MODEL_UNAVAILABLE';
+    } else if (lower.includes('verification required') || lower.includes('valid license') || lower.includes('#3501')) {
+        err.statusCode = 403;
+        err.code = 'ACP_ACCOUNT_RESTRICTED';
+    } else if (lower.includes('authentication') || lower.includes('unauthenticated')) {
+        err.statusCode = 401;
+        err.code = 'ACP_UNAUTHENTICATED';
+    } else {
+        err.statusCode = 502;
+        err.code = 'ACP_UPSTREAM_ERROR';
+    }
+    return err;
+};
+
+export const resolveDefaultBinary = (extraCandidates = []) => {
+    const envBin = String(process.env.ST_ACP_BINARY || process.env.ACP_BINARY || '').trim();
+    if (envBin) return envBin;
+
+    const platformCandidates = process.platform === 'win32'
+        ? [
+            process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe') : '',
+            path.join(os.homedir(), 'AppData', 'Local', 'agy', 'bin', 'agy.exe')
+        ]
+        : [
+            path.join(os.homedir(), '.local', 'bin', 'agy'),
+            '/usr/local/bin/agy',
+            '/opt/homebrew/bin/agy'
+        ];
+
+    for (const candidate of [...extraCandidates, ...platformCandidates]) {
+        if (candidate && fsSync.existsSync(candidate)) return candidate;
+    }
+    return 'agy';
+};
+
+const parseConfiguredArgs = (customArgs) => {
+    if (Array.isArray(customArgs)) return customArgs.map(String);
+    const raw = String(process.env.ST_ACP_ARGS_JSON || process.env.ACP_ARGS_JSON || '').trim();
+    if (raw) {
+        try {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) return parsed.map(String);
+        } catch {
+            // 回退官方默认参数
+        }
+    }
+    return ['acp', '--stdio', '--agent', ACP_TEXT_AGENT_NAME, '--disable-telemetry'];
+};
+
+export class AcpRuntimeBridge {
+    constructor(options = {}) {
+        const extraBinCandidates = Array.isArray(options.binaryCandidates) ? options.binaryCandidates : [];
+        this.binary = options.binary || resolveDefaultBinary(extraBinCandidates);
+        this.customArgsProvided = Array.isArray(options.args) || Boolean(String(process.env.ST_ACP_ARGS_JSON || process.env.ACP_ARGS_JSON || '').trim());
+        this.args = parseConfiguredArgs(options.args);
+        this.loginArgs = Array.isArray(options.loginArgs)
+            ? options.loginArgs.map(String)
+            : ((process.env.ST_ACP_LOGIN_ARGS_JSON || process.env.ACP_LOGIN_ARGS_JSON)
+                ? (() => {
+                    try {
+                        const parsed = JSON.parse(process.env.ST_ACP_LOGIN_ARGS_JSON || process.env.ACP_LOGIN_ARGS_JSON);
+                        return Array.isArray(parsed) ? parsed.map(String) : ['acp', '--login'];
+                    } catch {
+                        return ['acp', '--login'];
+                    }
+                })()
+                : ['acp', '--login']);
+        this.dataDir = options.dataDir || os.tmpdir();
+        this.homeDir = options.homeDir ? path.resolve(options.homeDir) : '';
+        this.workspaceDir = options.workspaceDir || path.join(this.dataDir, 'acp-workspace');
+        const configuredLogFile = String(options.logFilePath || '').trim() || extractLogFileArg(this.args);
+        this.logFilePath = configuredLogFile || (this.customArgsProvided ? '' : path.join(this.workspaceDir, 'acp-runtime.log'));
+        this.cancelGraceTimeoutMs = Math.max(100, Number(options.cancelGraceTimeoutMs) || CANCEL_GRACE_TIMEOUT_MS);
+        this.logWatchIntervalMs = Math.max(50, Number(options.logWatchIntervalMs) || 1500);
+        this.probeCooldownMs = Math.max(0, Number(options.probeCooldownMs ?? 60_000));
+        this.quotaCacheTtlMs = Math.max(0, Number(options.quotaCacheTtlMs ?? 60_000));
+        this.log = typeof options.log === 'function' ? options.log : (...args) => console.log(new Date().toISOString(), ...args);
+        this.enableUsageCli = options.enableUsageCli ?? !this.customArgsProvided;
+
+        this.child = null;
+        this.pendingLogin = null;
+        this.stdoutBuffer = '';
+        this.nextRpcId = 1;
+        this.pendingRequests = new Map();
+        this.initPromise = null;
+        this.initialized = false;
+        this.agentInfo = null;
+        this.agentCapabilities = null;
+        this.authMethods = [];
+
+        this.cachedTier = null;
+        this.cachedModels = [];
+        this.cachedConfigOptions = [];
+        this.cachedCurrentModelId = '';
+        this.cachedQuota = null;
+        this.lastQuotaAt = 0;
+        this.lastAuthOkAt = 0;
+        this.lastProbeAt = 0;
+        this.lastActivityAt = Date.now();
+
+        this.sessions = new Map();
+        this.activeTurnsBySession = new Map();
+        this.activeTurnsById = new Map();
+        this._turnQueue = Promise.resolve();
+        this._pendingTurns = 0;
+        this._inFlightConversations = new Set();
+        this._probePromise = null;
+        this._quotaPromise = null;
+        this._lastRefreshProbeAt = 0;
+        this.disposed = false;
+    }
+
+    async ensureWorkspaceDir() {
+        await fs.mkdir(this.workspaceDir, { recursive: true });
+        const pluginDir = path.join(this.workspaceDir, '.agents', 'plugins', ACP_TEXT_AGENT_NAME);
+        const agentsDir = path.join(pluginDir, 'agents');
+        await fs.mkdir(agentsDir, { recursive: true });
+        await fs.writeFile(
+            path.join(pluginDir, 'plugin.json'),
+            JSON.stringify({ name: ACP_TEXT_AGENT_NAME }),
+            'utf8'
+        );
+        await fs.writeFile(
+            path.join(agentsDir, `${ACP_TEXT_AGENT_NAME}.md`),
+            ACP_TEXT_AGENT_MD,
+            'utf8'
+        );
+        if (this.homeDir) {
+            await fs.mkdir(path.join(this.homeDir, '.gemini'), { recursive: true, mode: 0o700 });
+            await fs.mkdir(path.join(this.homeDir, '.config'), { recursive: true, mode: 0o700 });
+            await fs.mkdir(path.join(this.homeDir, '.local', 'share'), { recursive: true, mode: 0o700 });
+        }
+        return this.workspaceDir;
+    }
+
+    _buildChildEnv() {
+        if (!this.homeDir) return process.env;
+        return {
+            ...process.env,
+            HOME: this.homeDir,
+            USERPROFILE: this.homeDir,
+            XDG_CONFIG_HOME: path.join(this.homeDir, '.config'),
+            XDG_DATA_HOME: path.join(this.homeDir, '.local', 'share')
+        };
+    }
+
+    isProcessAlive() {
+        return Boolean(this.child && this.child.exitCode === null && !this.child.killed);
+    }
+
+    async ensureConnected() {
+        this.lastActivityAt = Date.now();
+        if (this.disposed) throw new Error('ACP Runtime 已关闭');
+        if (this.initialized && this.isProcessAlive()) return;
+        if (this.initPromise) return this.initPromise;
+
+        this.initPromise = (async () => {
+            await this.ensureWorkspaceDir();
+            this._cleanupProcessState(new Error('重新初始化 ACP Runtime'));
+
+            let child;
+            const hasLogFlag = this.args.some(arg => arg === '--log-file' || arg === '--cli_log_file' || String(arg).startsWith('--log-file=') || String(arg).startsWith('--cli_log_file='));
+            const spawnArgs = this.logFilePath && !this.customArgsProvided && !hasLogFlag
+                ? [...this.args, '--log-file', this.logFilePath]
+                : this.args;
+            if (this.logFilePath) {
+                try { await fs.writeFile(this.logFilePath, '', 'utf8'); } catch { }
+            }
+            try {
+                child = spawn(this.binary, spawnArgs, {
+                    cwd: this.workspaceDir,
+                    env: this._buildChildEnv(),
+                    stdio: ['pipe', 'pipe', 'pipe'],
+                    windowsHide: true
+                });
+            } catch (error) {
+                const err = new Error(`无法启动官方 Antigravity ACP Runtime (${this.binary}): ${error.message}`);
+                err.code = error.code || 'ACP_SPAWN_FAILED';
+                throw err;
+            }
+
+            this.child = child;
+            this.stdoutBuffer = '';
+
+            let spawnError = null;
+            const spawnErrorPromise = new Promise((_, reject) => {
+                child.once('error', (error) => {
+                    spawnError = error;
+                    const err = error.code === 'ENOENT'
+                        ? Object.assign(new Error(`未检测到官方 Antigravity CLI（${this.binary}），请先在容器持久化目录安装官方 agy`), { code: 'ENOENT' })
+                        : Object.assign(new Error(`Antigravity ACP Runtime 启动失败：${sanitizeLogText(error.message)}`), { code: error.code || 'ACP_SPAWN_FAILED' });
+                    reject(err);
+                });
+            });
+
+            child.stdout.on('data', (chunk) => this._handleStdoutChunk(chunk));
+            child.stderr.on('data', (chunk) => {
+                const line = sanitizeLogText(chunk.toString('utf8').trim(), 300);
+                if (line && process.env.ST_ACP_DEBUG === '1') {
+                    this.log('[ST-ACP stderr]', line);
+                }
+            });
+            child.on('exit', (code, signal) => {
+                if (this.child !== child) return;
+                const reason = new Error(`Antigravity ACP Runtime 已退出 (code=${code ?? 'null'}, signal=${signal ?? 'null'})`);
+                reason.code = 'ACP_PROCESS_EXITED';
+                this.child = null;
+                this.initialized = false;
+                this._rejectAllPending(reason);
+                this.sessions.clear();
+            });
+
+            const initResult = await Promise.race([
+                this._sendRequest('initialize', {
+                    protocolVersion: PROTOCOL_VERSION,
+                    clientCapabilities: {},
+                    clientInfo: CLIENT_INFO
+                }, DEFAULT_INIT_TIMEOUT_MS),
+                spawnErrorPromise
+            ]);
+
+            if (spawnError) throw spawnError;
+
+            this.initialized = true;
+            this.agentInfo = initResult?.agentInfo || { name: 'Antigravity ACP Server', version: '' };
+            this.agentCapabilities = initResult?.agentCapabilities || {};
+            this.authMethods = Array.isArray(initResult?.authMethods) ? initResult.authMethods : [];
+            this.log(`[ST-ACP] 已连接 ${this.agentInfo.name || 'Antigravity ACP'} ${this.agentInfo.version || ''}`.trim());
+        })();
+
+        try {
+            await this.initPromise;
+        } catch (error) {
+            this._cleanupProcessState(error);
+            throw error;
+        } finally {
+            this.initPromise = null;
+        }
+    }
+
+    _cleanupProcessState(reason) {
+        if (this.child) {
+            const old = this.child;
+            this.child = null;
+            try { old.kill('SIGTERM'); } catch { }
+            const forceKillTimer = setTimeout(() => {
+                if (old.exitCode === null && !old.killed) {
+                    try { old.kill('SIGKILL'); } catch { }
+                }
+            }, 3000);
+            forceKillTimer.unref?.();
+        }
+        this.initialized = false;
+        this._rejectAllPending(reason);
+        this.sessions.clear();
+    }
+
+    _rejectAllPending(reason) {
+        for (const [, pending] of this.pendingRequests.entries()) {
+            clearTimeout(pending.timer);
+            pending.reject(reason);
+        }
+        this.pendingRequests.clear();
+        for (const [, turn] of this.activeTurnsBySession.entries()) {
+            turn.onFatal?.(reason);
+        }
+        this.activeTurnsBySession.clear();
+        this.activeTurnsById.clear();
+    }
+
+    _writeJsonRpc(payload) {
+        if (!this.isProcessAlive() || !this.child?.stdin?.writable) {
+            throw Object.assign(new Error('Antigravity ACP Runtime 未运行'), { code: 'ACP_NOT_RUNNING' });
+        }
+        this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+    }
+
+    _sendNotification(method, params = {}) {
+        this._writeJsonRpc({ jsonrpc: '2.0', method, params });
+    }
+
+    _sendRequest(method, params = {}, timeoutMs = DEFAULT_RPC_TIMEOUT_MS) {
+        return new Promise((resolve, reject) => {
+            const id = this.nextRpcId++;
+            let timer = null;
+            if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+                timer = setTimeout(() => {
+                    this.pendingRequests.delete(id);
+                    const err = new Error(`ACP 请求超时（${method}）`);
+                    err.name = 'TimeoutError';
+                    err.code = 'ACP_TIMEOUT';
+                    reject(err);
+                }, timeoutMs);
+            }
+            this.pendingRequests.set(id, { resolve, reject, timer, method });
+            try {
+                this._writeJsonRpc({ jsonrpc: '2.0', id, method, params });
+            } catch (error) {
+                clearTimeout(timer);
+                this.pendingRequests.delete(id);
+                reject(error);
+            }
+        });
+    }
+
+    _handleStdoutChunk(chunk) {
+        this.stdoutBuffer += chunk.toString('utf8');
+        const lines = this.stdoutBuffer.split('\n');
+        this.stdoutBuffer = lines.pop() || '';
+        for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line) continue;
+            let msg;
+            try {
+                msg = JSON.parse(line);
+            } catch {
+                continue;
+            }
+            this._handleRpcMessage(msg);
+        }
+    }
+
+    _handleRpcMessage(msg) {
+        if (!msg || typeof msg !== 'object') return;
+
+        if (msg.id !== undefined && (msg.result !== undefined || msg.error !== undefined) && !msg.method) {
+            const pending = this.pendingRequests.get(msg.id);
+            if (!pending) return;
+            clearTimeout(pending.timer);
+            this.pendingRequests.delete(msg.id);
+            if (msg.error) {
+                const err = new Error(sanitizeLogText(msg.error.message || 'ACP Runtime 返回错误', 500));
+                err.code = msg.error.code;
+                err.data = msg.error.data;
+                pending.reject(err);
+            } else {
+                pending.resolve(msg.result);
+            }
+            return;
+        }
+
+        // 合规与安全护栏：严禁执行本机文件/终端工具调用，全部拒绝。
+        if (msg.id !== undefined && msg.method) {
+            if (msg.method === 'session/request_permission') {
+                this.log('[ST-ACP] 拦截并拒绝来自 Runtime 的工具权限请求（纯文本模式）');
+                try {
+                    this._writeJsonRpc({
+                        jsonrpc: '2.0',
+                        id: msg.id,
+                        result: { outcome: { outcome: 'cancelled' } }
+                    });
+                } catch { }
+                return;
+            }
+            try {
+                this._writeJsonRpc({
+                    jsonrpc: '2.0',
+                    id: msg.id,
+                    error: { code: -32601, message: `Method not supported: ${msg.method}` }
+                });
+            } catch { }
+            return;
+        }
+
+        if (msg.method === 'session/update' && msg.params) {
+            const sessionId = String(msg.params.sessionId || '');
+            const update = msg.params.update;
+            if (!sessionId || !update || typeof update !== 'object') return;
+
+            if (update.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)) {
+                this.cachedConfigOptions = update.configOptions;
+            }
+
+            const turn = this.activeTurnsBySession.get(sessionId);
+            if (turn) turn.onUpdate?.(update);
+        }
+    }
+
+    _updateMetadataFromSession(sessionResult) {
+        if (!sessionResult || typeof sessionResult !== 'object') return;
+        const models = sessionResult.models?.availableModels;
+        if (Array.isArray(models) && models.length) {
+            this.cachedModels = models.map(item => ({
+                id: String(item.modelId || item.id || '').trim(),
+                modelId: String(item.modelId || item.id || '').trim(),
+                name: String(item.name || item.modelId || item.id || '').trim()
+            })).filter(item => item.id);
+        }
+        if (sessionResult.models?.currentModelId) {
+            this.cachedCurrentModelId = String(sessionResult.models.currentModelId);
+        }
+        if (Array.isArray(sessionResult.configOptions) && sessionResult.configOptions.length) {
+            this.cachedConfigOptions = sessionResult.configOptions;
+        }
+        const tier = sessionResult._meta?.antigravity?.tier;
+        if (tier && typeof tier === 'object') {
+            this.cachedTier = {
+                id: String(tier.id || ''),
+                name: String(tier.name || '')
+            };
+        }
+        this.lastAuthOkAt = Date.now();
+    }
+
+    async _closeSessionQuietly(sessionId) {
+        if (!sessionId || !this.isProcessAlive()) return;
+        try {
+            await this._sendRequest('session/close', { sessionId }, 5000);
+        } catch {
+            // ignore
+        }
+    }
+
+    async _evictStaleSessions() {
+        const now = Date.now();
+        for (const [key, entry] of this.sessions.entries()) {
+            if (!entry.busy && now - entry.updatedAt > SESSION_IDLE_TTL_MS) {
+                this.sessions.delete(key);
+                await this._closeSessionQuietly(entry.sessionId);
+            }
+        }
+        while (this.sessions.size > MAX_CACHED_SESSIONS) {
+            let oldestKey = '';
+            let oldestAt = Infinity;
+            for (const [key, entry] of this.sessions.entries()) {
+                if (!entry.busy && entry.updatedAt < oldestAt) {
+                    oldestAt = entry.updatedAt;
+                    oldestKey = key;
+                }
+            }
+            if (!oldestKey) break;
+            const evicted = this.sessions.get(oldestKey);
+            this.sessions.delete(oldestKey);
+            await this._closeSessionQuietly(evicted?.sessionId);
+        }
+    }
+
+    async _probeQuotaSummary({ force = false } = {}) {
+        if (!this.enableUsageCli) return null;
+        const now = Date.now();
+        if (!force && this.cachedQuota !== null && this.quotaCacheTtlMs > 0 && (now - this.lastQuotaAt < this.quotaCacheTtlMs)) {
+            return this.cachedQuota;
+        }
+        if (this._quotaPromise) return this._quotaPromise;
+        this._quotaPromise = new Promise((resolve) => {
+            execFile(this.binary, ['usage', '--json'], { timeout: 6000, env: this._buildChildEnv(), windowsHide: true }, (error, stdout) => {
+                if (error || !stdout) return resolve(null);
+                try {
+                    const parsed = JSON.parse(String(stdout).trim());
+                    const groups = parsed?.command?.data?.groups;
+                    if (!Array.isArray(groups)) return resolve(null);
+                    const normalized = groups.map(group => ({
+                        name: String(group?.name || ''),
+                        buckets: (Array.isArray(group?.buckets) ? group.buckets : []).map(bucket => ({
+                            id: String(bucket?.id || ''),
+                            name: String(bucket?.name || ''),
+                            window: String(bucket?.window || ''),
+                            remainingFraction: Number(bucket?.remaining_fraction),
+                            resetTime: String(bucket?.reset_time || '')
+                        }))
+                    }));
+                    this.cachedQuota = normalized;
+                    this.lastQuotaAt = Date.now();
+                    resolve(normalized);
+                } catch {
+                    resolve(null);
+                }
+            });
+        }).finally(() => {
+            this._quotaPromise = null;
+        });
+        return this._quotaPromise;
+    }
+
+    async getStatus({ includeQuota = false, refreshModels = false, forceQuota = false } = {}) {
+        try {
+            await this.ensureConnected();
+        } catch (error) {
+            const missing = error.code === 'ENOENT';
+            return {
+                ok: false,
+                status: missing ? 'binary_missing' : 'error',
+                installed: !missing,
+                authenticated: false,
+                binary: path.basename(this.binary),
+                runtime: null,
+                tier: null,
+                authMethods: [],
+                modelsCount: 0,
+                activeSessions: this.sessions.size,
+                quota: null,
+                quotaSource: '',
+                quotaCachedAt: 0,
+                error: sanitizeLogText(error.message || '无法连接官方 Antigravity ACP Runtime')
+            };
+        }
+
+        const now = Date.now();
+        const minRefreshCooldown = Math.min(this.probeCooldownMs, 10_000);
+        const allowRefresh = refreshModels && (!this._lastRefreshProbeAt || (now - this._lastRefreshProbeAt >= minRefreshCooldown));
+        const cooldownExpired = !this.lastProbeAt || (now - this.lastProbeAt >= this.probeCooldownMs);
+        const shouldProbeSession = allowRefresh || (!this.cachedModels.length && !this.lastAuthOkAt) || (!this.lastAuthOkAt && cooldownExpired);
+        if (shouldProbeSession) {
+            if (!this._probePromise) {
+                this.lastProbeAt = now;
+                if (allowRefresh) this._lastRefreshProbeAt = now;
+                this._probePromise = (async () => {
+                    const probe = await this._sendRequest('session/new', {
+                        cwd: this.workspaceDir,
+                        mcpServers: []
+                    }, DEFAULT_RPC_TIMEOUT_MS);
+                    this._updateMetadataFromSession(probe);
+                    await this._closeSessionQuietly(probe?.sessionId);
+                })().finally(() => {
+                    this._probePromise = null;
+                });
+            }
+            try {
+                await this._probePromise;
+            } catch (error) {
+                if (isAuthError(error)) {
+                    this.cachedModels = [];
+                    this.cachedTier = null;
+                    this.lastAuthOkAt = 0;
+                    return {
+                        ok: true,
+                        status: 'unauthenticated',
+                        installed: true,
+                        authenticated: false,
+                        binary: path.basename(this.binary),
+                        runtime: this.agentInfo,
+                        capabilities: {
+                            image: Boolean(this.agentCapabilities?.promptCapabilities?.image),
+                            systemPromptAppend: Boolean(this.agentCapabilities?._meta?.antigravity?.systemPrompt?.append),
+                            logout: Boolean(this.agentCapabilities?.auth?.logout)
+                        },
+                        tier: null,
+                        authMethods: this.authMethods,
+                        modelsCount: 0,
+                        activeSessions: this.sessions.size,
+                        quota: null,
+                        quotaSource: '',
+                        quotaCachedAt: 0,
+                        error: 'Google Antigravity 尚未登录或授权已过期，请点击登录完成官方授权。'
+                    };
+                }
+                return {
+                    ok: false,
+                    status: 'error',
+                    installed: true,
+                    authenticated: false,
+                    binary: path.basename(this.binary),
+                    runtime: this.agentInfo,
+                    tier: null,
+                    authMethods: this.authMethods,
+                    modelsCount: 0,
+                    activeSessions: this.sessions.size,
+                    quota: null,
+                    quotaSource: '',
+                    quotaCachedAt: 0,
+                    error: sanitizeLogText(error.message || 'ACP Runtime 探测失败')
+                };
+            }
+        }
+
+        const quota = includeQuota ? await this._probeQuotaSummary({ force: Boolean(forceQuota || refreshModels) }) : null;
+        return {
+            ok: true,
+            status: 'ready',
+            installed: true,
+            authenticated: true,
+            binary: path.basename(this.binary),
+            runtime: this.agentInfo,
+            capabilities: {
+                image: Boolean(this.agentCapabilities?.promptCapabilities?.image),
+                systemPromptAppend: Boolean(this.agentCapabilities?._meta?.antigravity?.systemPrompt?.append),
+                logout: Boolean(this.agentCapabilities?.auth?.logout)
+            },
+            tier: this.cachedTier,
+            authMethods: this.authMethods,
+            currentModelId: this.cachedCurrentModelId,
+            modelsCount: this.cachedModels.length,
+            activeSessions: this.sessions.size,
+            quota,
+            quotaSource: quota ? 'agy-usage-cli' : '',
+            quotaCachedAt: quota ? this.lastQuotaAt : 0,
+            error: ''
+        };
+    }
+
+    cancelInteractiveLogin() {
+        const pending = this.pendingLogin;
+        if (!pending) return false;
+        this.pendingLogin = null;
+        clearTimeout(pending.timer);
+        try { pending.child.kill(); } catch { }
+        return true;
+    }
+
+    async startInteractiveLogin() {
+        this.cancelInteractiveLogin();
+        await this.ensureWorkspaceDir();
+
+        const loginSessionId = crypto.randomUUID();
+        const child = spawn(this.binary, this.loginArgs, {
+            cwd: this.workspaceDir,
+            env: this._buildChildEnv(),
+            stdio: ['pipe', 'pipe', 'pipe'],
+            windowsHide: true
+        });
+
+        let outputBuffer = '';
+        let authUrl = '';
+        let exited = false;
+        let exitCode = null;
+        let exitResolve;
+        const exitPromise = new Promise((resolve) => { exitResolve = resolve; });
+
+        const urlPromise = new Promise((resolve, reject) => {
+            const startupTimer = setTimeout(() => {
+                if (!authUrl) {
+                    try { child.kill(); } catch { }
+                    reject(new Error('启动官方 agy acp --login 超时，未获取到 Google 授权链接'));
+                }
+            }, 15000);
+
+            const inspectText = (chunk) => {
+                outputBuffer += chunk.toString('utf8');
+                if (authUrl) return;
+                const match = outputBuffer.match(/https:\/\/accounts\.google\.com\/[^\s"'<>]+/i);
+                if (match) {
+                    authUrl = match[0].trim();
+                    clearTimeout(startupTimer);
+                    resolve(authUrl);
+                }
+            };
+
+            child.stdout.on('data', inspectText);
+            child.stderr.on('data', inspectText);
+            child.once('error', (error) => {
+                clearTimeout(startupTimer);
+                reject(error.code === 'ENOENT'
+                    ? new Error(`未检测到官方 Antigravity CLI（${this.binary}），请先安装官方 agy`)
+                    : new Error(`启动官方 agy acp --login 失败：${sanitizeLogText(error.message)}`));
+            });
+            child.once('exit', (code, signal) => {
+                exited = true;
+                exitCode = code;
+                clearTimeout(startupTimer);
+                exitResolve({ code, signal, output: outputBuffer });
+                if (this.pendingLogin?.id === loginSessionId) {
+                    clearTimeout(this.pendingLogin.timer);
+                    this.pendingLogin = null;
+                }
+                if (!authUrl) {
+                    if (code === 0) {
+                        resolve('');
+                    } else {
+                        reject(new Error(sanitizeLogText(outputBuffer.trim() || `agy acp --login 异常退出 (code=${code ?? 'null'})`)));
+                    }
+                }
+            });
+        });
+
+        const capturedUrl = await urlPromise;
+        if (!capturedUrl && exited && exitCode === 0) {
+            this._cleanupProcessState(new Error('刷新登录后的 ACP Runtime'));
+            this.cachedQuota = null;
+            this.lastQuotaAt = 0;
+            const status = await this.getStatus({ includeQuota: true, refreshModels: true, forceQuota: true });
+            return { ok: status.authenticated, methodId: 'oauth-personal', status };
+        }
+
+        const ttlTimer = setTimeout(() => {
+            if (this.pendingLogin?.id === loginSessionId) {
+                this.cancelInteractiveLogin();
+            }
+        }, DEFAULT_HEADLESS_LOGIN_TTL_MS);
+
+        this.pendingLogin = {
+            id: loginSessionId,
+            child,
+            authUrl: capturedUrl,
+            timer: ttlTimer,
+            exitPromise
+        };
+
+        this.log('[ST-ACP] 已启动官方 agy acp --login 无浏览器授权码流程');
+        return {
+            ok: false,
+            needsCodeInput: true,
+            loginSessionId,
+            authUrl: capturedUrl,
+            message: '当前运行环境无桌面浏览器（Unraid / Docker），请打开下方官方链接完成 Google 登录，然后将页面显示的授权码或完整回调 URL 粘贴到下方提交。'
+        };
+    }
+
+    async completeInteractiveLogin({ loginSessionId = '', codeOrUrl = '' } = {}) {
+        const pending = this.pendingLogin;
+        if (!pending) {
+            throw Object.assign(new Error('没有进行中的官方授权流程，请重新点击「登录 Google Antigravity」'), { statusCode: 400 });
+        }
+        if (loginSessionId && pending.id !== String(loginSessionId)) {
+            throw Object.assign(new Error('授权会话已过期，请重新点击「登录 Google Antigravity」'), { statusCode: 400 });
+        }
+        const cleaned = String(codeOrUrl || '').replace(/[\r\n]+/g, '').trim();
+        if (!cleaned) {
+            throw Object.assign(new Error('请先粘贴 Google 授权页面返回的授权码或完整回调 URL'), { statusCode: 400 });
+        }
+        if (!pending.child?.stdin?.writable) {
+            this.cancelInteractiveLogin();
+            throw Object.assign(new Error('官方登录进程已结束，请重新点击「登录 Google Antigravity」'), { statusCode: 400 });
+        }
+
+        pending.child.stdin.write(`${cleaned}\n`);
+        try { pending.child.stdin.end(); } catch { }
+
+        const outcome = await Promise.race([
+            pending.exitPromise,
+            new Promise((_, reject) => setTimeout(() => reject(new Error('等待官方授权确认超时，请重试')), 30000))
+        ]);
+
+        this.cancelInteractiveLogin();
+        if (outcome.code !== 0) {
+            const tail = sanitizeLogText(String(outcome.output || '').split('\n').slice(-4).join(' '), 300);
+            throw Object.assign(new Error(tail || '官方授权码校验失败，请重新获取授权链接并重试'), { statusCode: 401 });
+        }
+
+        this._cleanupProcessState(new Error('重新加载官方授权状态'));
+        this.cachedModels = [];
+        this.cachedTier = null;
+        this.cachedQuota = null;
+        this.lastQuotaAt = 0;
+        this.lastAuthOkAt = 0;
+        this._lastRefreshProbeAt = 0;
+        const status = await this.getStatus({ includeQuota: true, refreshModels: true, forceQuota: true });
+        return {
+            ok: Boolean(status.authenticated),
+            status
+        };
+    }
+
+    async authenticate({ methodId = 'oauth-personal', forceCodeFlow = false } = {}) {
+        if (forceCodeFlow) {
+            return this.startInteractiveLogin();
+        }
+        await this.ensureConnected();
+        const chosen = String(methodId || 'oauth-personal').trim();
+        if (this.authMethods.length && !this.authMethods.some(m => m.id === chosen)) {
+            throw Object.assign(new Error(`不支持的官方认证方式：${chosen}`), { statusCode: 400 });
+        }
+
+        let authResult;
+        try {
+            authResult = await this._sendRequest('authenticate', { methodId: chosen }, DEFAULT_AUTH_TIMEOUT_MS);
+        } catch (error) {
+            if (isNoBrowserError(error) && (chosen === 'oauth-personal' || chosen === 'oauth-business')) {
+                return this.startInteractiveLogin();
+            }
+            throw error;
+        }
+        const tier = authResult?._meta?.antigravity?.tier;
+        if (tier && typeof tier === 'object') {
+            this.cachedTier = { id: String(tier.id || ''), name: String(tier.name || '') };
+        }
+        this.cachedQuota = null;
+        this.lastQuotaAt = 0;
+        this._lastRefreshProbeAt = 0;
+        const status = await this.getStatus({ includeQuota: true, refreshModels: true, forceQuota: true });
+        return {
+            ok: status.authenticated,
+            methodId: chosen,
+            status
+        };
+    }
+
+    async logout() {
+        await this.ensureConnected();
+        for (const [, entry] of this.sessions.entries()) {
+            await this._closeSessionQuietly(entry.sessionId);
+        }
+        this.sessions.clear();
+        this.cachedModels = [];
+        this.cachedConfigOptions = [];
+        this.cachedTier = null;
+        this.cachedCurrentModelId = '';
+        this.cachedQuota = null;
+        this.lastQuotaAt = 0;
+        this.lastAuthOkAt = 0;
+        this._lastRefreshProbeAt = 0;
+
+        try {
+            await this._sendRequest('logout', {}, 15000);
+        } catch (error) {
+            if (!isAuthError(error)) throw error;
+        }
+        return { ok: true, authenticated: false };
+    }
+
+    async listModels({ refresh = false } = {}) {
+        const status = await this.getStatus({ includeQuota: false, refreshModels: refresh || !this.cachedModels.length });
+        if (!status.authenticated) {
+            const err = new Error(status.error || '请先完成 Google Antigravity 账号授权');
+            err.statusCode = status.status === 'unauthenticated' ? 401 : 503;
+            err.acpStatus = status.status;
+            throw err;
+        }
+        return {
+            models: this.cachedModels,
+            currentModelId: this.cachedCurrentModelId,
+            configOptions: this.cachedConfigOptions,
+            tier: this.cachedTier,
+            runtime: this.agentInfo
+        };
+    }
+
+    async resetSession(conversationKey = '') {
+        const key = String(conversationKey || '').trim();
+        let closed = 0;
+        if (key) {
+            const entry = this.sessions.get(key);
+            if (entry) {
+                this.sessions.delete(key);
+                await this._closeSessionQuietly(entry.sessionId);
+                closed = 1;
+            }
+        } else {
+            for (const [k, entry] of this.sessions.entries()) {
+                if (entry.busy) continue;
+                this.sessions.delete(k);
+                await this._closeSessionQuietly(entry.sessionId);
+                closed += 1;
+            }
+        }
+        return { ok: true, closed };
+    }
+
+    cancelTurn(turnId) {
+        const turn = this.activeTurnsById.get(String(turnId || ''));
+        if (!turn) return false;
+        turn.cancel?.();
+        return true;
+    }
+
+    async _createConfiguredSession({ systemPrompt, model, reasoningEffort }) {
+        const params = {
+            cwd: this.workspaceDir,
+            mcpServers: []
+        };
+        if (systemPrompt && this.agentCapabilities?._meta?.antigravity?.systemPrompt?.append !== false) {
+            params._meta = {
+                antigravity: {
+                    systemPrompt: { append: systemPrompt }
+                }
+            };
+        }
+        const created = await this._sendRequest('session/new', params, DEFAULT_RPC_TIMEOUT_MS);
+        this._updateMetadataFromSession(created);
+        const sessionId = String(created?.sessionId || '');
+        if (!sessionId) throw new Error('ACP Runtime 未返回有效的 sessionId');
+
+        const applied = await this._applyModelAndThought(sessionId, {
+            model,
+            reasoningEffort,
+            currentModelId: created?.models?.currentModelId || '',
+            configOptions: created?.configOptions || this.cachedConfigOptions
+        });
+
+        return {
+            sessionId,
+            modelId: applied.modelId,
+            thoughtLevel: applied.thoughtLevel
+        };
+    }
+
+    async _applyModelAndThought(sessionId, { model, reasoningEffort, currentModelId = '', configOptions = [] }) {
+        const { targetModelId, targetThoughtLevel } = resolveAcpModelAndThought({
+            model,
+            reasoningEffort,
+            availableModels: this.cachedModels,
+            configOptions: configOptions.length ? configOptions : this.cachedConfigOptions
+        });
+
+        let activeModelId = currentModelId || this.cachedCurrentModelId;
+        if (targetModelId && targetModelId !== activeModelId) {
+            await this._sendRequest('session/set_model', {
+                sessionId,
+                modelId: targetModelId
+            }, DEFAULT_RPC_TIMEOUT_MS);
+            activeModelId = targetModelId;
+        }
+
+        let activeThoughtLevel = '';
+        if (targetThoughtLevel) {
+            try {
+                const res = await this._sendRequest('session/set_config_option', {
+                    sessionId,
+                    configId: 'thought_level',
+                    value: targetThoughtLevel
+                }, DEFAULT_RPC_TIMEOUT_MS);
+                if (Array.isArray(res?.configOptions)) {
+                    this.cachedConfigOptions = res.configOptions;
+                }
+                activeThoughtLevel = targetThoughtLevel;
+            } catch {
+                // 模型不支持该档位时沿用 Runtime 默认
+            }
+        }
+
+        return { modelId: activeModelId, thoughtLevel: activeThoughtLevel };
+    }
+
+    async runChatTurn({
+        turnId = crypto.randomUUID(),
+        conversationKey = 'default',
+        model = '',
+        messages = [],
+        reasoningEffort = '',
+        assistantName = '',
+        resetSession = false,
+        timeoutMs = DEFAULT_CHAT_IDLE_TIMEOUT_MS,
+        signal = null,
+        onEvent = null
+    }) {
+        const key = String(conversationKey || 'default').trim().slice(0, 160) || 'default';
+        if (this._inFlightConversations.has(key) || this.sessions.get(key)?.busy) {
+            throw Object.assign(new Error('当前对话已有正在生成的 ACP 请求，请等待完成或先点击停止生成'), { statusCode: 409 });
+        }
+
+        this._inFlightConversations.add(key);
+        this._pendingTurns += 1;
+
+        const prevTurn = this._turnQueue;
+        let releaseQueue;
+        this._turnQueue = new Promise((resolve) => { releaseQueue = resolve; });
+
+        try {
+            await prevTurn;
+            if (signal?.aborted) {
+                const abortErr = new Error('已停止生成');
+                abortErr.name = 'AbortError';
+                abortErr.cancelled = true;
+                throw abortErr;
+            }
+
+            await this.ensureConnected();
+            await this._evictStaleSessions();
+
+            const existing = this.sessions.get(key) || null;
+            if (existing?.busy) {
+                throw Object.assign(new Error('当前对话已有正在生成的 ACP 请求，请等待完成或先点击停止生成'), { statusCode: 409 });
+            }
+
+            const plan = planAcpTurn({
+                messages,
+                previousSession: existing,
+                resetSession: Boolean(resetSession)
+            });
+
+            const executeWithPlan = async (currentPlan) => {
+                let sessionId = currentPlan.sessionId;
+                let sessionReused = currentPlan.mode === 'reuse';
+                let activeModelId = existing?.modelId || '';
+                let activeThoughtLevel = existing?.thoughtLevel || '';
+
+                if (sessionReused) {
+                    try {
+                        const applied = await this._applyModelAndThought(sessionId, {
+                            model,
+                            reasoningEffort,
+                            currentModelId: activeModelId,
+                            configOptions: this.cachedConfigOptions
+                        });
+                        activeModelId = applied.modelId;
+                        activeThoughtLevel = applied.thoughtLevel;
+                    } catch (error) {
+                        if (isSessionNotFoundError(error)) {
+                            this.sessions.delete(key);
+                            sessionReused = false;
+                            currentPlan = planAcpTurn({ messages, previousSession: null, resetSession: true });
+                        } else {
+                            throw error;
+                        }
+                    }
+                }
+
+                if (!sessionReused) {
+                    if (existing?.sessionId) {
+                        this.sessions.delete(key);
+                        await this._closeSessionQuietly(existing.sessionId);
+                    }
+                    const created = await this._createConfiguredSession({
+                        systemPrompt: currentPlan.sessionSystemPrompt !== undefined
+                            ? currentPlan.sessionSystemPrompt
+                            : currentPlan.systemPrompt,
+                        model,
+                        reasoningEffort
+                    });
+                    sessionId = created.sessionId;
+                    activeModelId = created.modelId;
+                    activeThoughtLevel = created.thoughtLevel;
+                }
+
+                const sessionEntry = {
+                    sessionId,
+                    systemHash: currentPlan.systemHash,
+                    modelId: activeModelId,
+                    thoughtLevel: activeThoughtLevel,
+                    confirmedPrefixCount: existing?.confirmedPrefixCount || 0,
+                    confirmedPrefixHash: existing?.confirmedPrefixHash || '',
+                    updatedAt: Date.now(),
+                    busy: true
+                };
+                this.sessions.set(key, sessionEntry);
+
+                onEvent?.({
+                    type: 'session',
+                    turnId,
+                    sessionId,
+                    reused: sessionReused,
+                    modelId: activeModelId
+                });
+
+                let fullText = '';
+                let fullReasoning = '';
+                let softErrorText = '';
+                let cancelSent = false;
+                let timedOut = false;
+                let idleTimer = null;
+                let cancelGraceTimer = null;
+                let logWatchTimer = null;
+                let forceSettlePrompt = null;
+                let logStartOffset = 0;
+                if (this.logFilePath) {
+                    try { logStartOffset = fsSync.statSync(this.logFilePath).size; } catch { logStartOffset = 0; }
+                }
+                const idleLimit = Math.max(5000, Number(timeoutMs) || DEFAULT_CHAT_IDLE_TIMEOUT_MS);
+
+                const sendCancel = () => {
+                    if (cancelSent) return;
+                    cancelSent = true;
+                    try {
+                        this._sendNotification('session/cancel', { sessionId });
+                    } catch { }
+                    clearTimeout(cancelGraceTimer);
+                    cancelGraceTimer = setTimeout(() => {
+                        forceSettlePrompt?.({ stopReason: 'cancelled', _forcedCancel: true });
+                    }, this.cancelGraceTimeoutMs);
+                };
+
+                const touchIdleTimer = () => {
+                    clearTimeout(idleTimer);
+                    idleTimer = setTimeout(() => {
+                        timedOut = true;
+                        sendCancel();
+                    }, idleLimit);
+                };
+
+                const onAbort = () => sendCancel();
+                if (signal?.aborted) sendCancel();
+                else signal?.addEventListener('abort', onAbort, { once: true });
+
+                const turnRecord = {
+                    turnId,
+                    sessionId,
+                    cancel: sendCancel,
+                    onUpdate: (update) => {
+                        touchIdleTimer();
+                        const kind = update?.sessionUpdate;
+                        if (kind === 'agent_message_chunk') {
+                            const text = typeof update.content?.text === 'string' ? update.content.text : '';
+                            if (text) {
+                                if (!fullText && !softErrorText && ACP_SOFT_ERROR_RE.test(text)) {
+                                    softErrorText = text.trim();
+                                    sendCancel();
+                                    return;
+                                }
+                                if (softErrorText) {
+                                    if (softErrorText.length < 400) softErrorText += text;
+                                    return;
+                                }
+                                fullText += text;
+                                onEvent?.({ type: 'text', text });
+                            }
+                        } else if (kind === 'agent_thought_chunk') {
+                            const text = typeof update.content?.text === 'string' ? update.content.text : '';
+                            if (text) {
+                                fullReasoning += text;
+                                onEvent?.({ type: 'thought', text });
+                            }
+                        } else if (kind === 'usage_update') {
+                            onEvent?.({
+                                type: 'context_usage',
+                                used: Number(update.used) || 0,
+                                size: Number(update.size) || 0
+                            });
+                        }
+                    }
+                };
+
+                this.activeTurnsBySession.set(sessionId, turnRecord);
+                this.activeTurnsById.set(turnId, turnRecord);
+                touchIdleTimer();
+
+                if (this.logFilePath) {
+                    logWatchTimer = setInterval(() => {
+                        if (softErrorText || cancelSent) return;
+                        try {
+                            const stat = fsSync.statSync(this.logFilePath);
+                            if (stat.size <= logStartOffset) return;
+                            const readLen = Math.min(stat.size - logStartOffset, 65536);
+                            const fd = fsSync.openSync(this.logFilePath, 'r');
+                            const buf = Buffer.alloc(readLen);
+                            try {
+                                fsSync.readSync(fd, buf, 0, readLen, stat.size - readLen);
+                            } finally {
+                                fsSync.closeSync(fd);
+                            }
+                            const delta = buf.toString('utf8');
+                            const signalHit = detectAcpLogAbortSignal(delta, { allowSafetyCheck: !fullText });
+                            if (signalHit) {
+                                softErrorText = signalHit.message;
+                                this.log(`[ST-ACP upstream] 检测到 ${signalHit.kind}，快速中止避免重试循环`);
+                                sendCancel();
+                            }
+                        } catch {
+                            // ignore
+                        }
+                    }, this.logWatchIntervalMs);
+                }
+
+                try {
+                    const forceCancelPromise = new Promise((resolve) => {
+                        forceSettlePrompt = resolve;
+                    });
+                    const promptRpcPromise = this._sendRequest('session/prompt', {
+                        sessionId,
+                        prompt: currentPlan.promptBlocks
+                    }, 0);
+                    promptRpcPromise.catch(() => {});
+                    const promptResult = await Promise.race([promptRpcPromise, forceCancelPromise]);
+
+                    if (promptResult?._forcedCancel) {
+                        this.log('[ST-ACP] Runtime 未在宽限期内响应 session/cancel，强制回收子进程');
+                        this._cleanupProcessState(new Error('ACP Runtime 取消超时，已强制回收进程'));
+                    }
+
+                    if (softErrorText) {
+                        throw classifyAcpSoftError(softErrorText);
+                    }
+
+                    if (timedOut) {
+                        const err = new Error('Antigravity ACP 响应超时，请稍后重试');
+                        err.name = 'TimeoutError';
+                        err.statusCode = 504;
+                        throw err;
+                    }
+
+                    const stopReason = String(promptResult?.stopReason || 'end_turn');
+                    const usage = normalizeAcpUsage(promptResult?.usage);
+                    if (usage) onEvent?.({ type: 'usage', usage });
+
+                    if (stopReason === 'cancelled' || cancelSent || signal?.aborted) {
+                        this.sessions.delete(key);
+                        await this._closeSessionQuietly(sessionId);
+                        const abortErr = new Error('已停止生成');
+                        abortErr.name = 'AbortError';
+                        abortErr.cancelled = true;
+                        abortErr.partial = { content: fullText, reasoning: fullReasoning, usage, stopReason: 'cancelled' };
+                        throw abortErr;
+                    }
+
+                    if (key.startsWith('aux::')) {
+                        this.sessions.delete(key);
+                        await this._closeSessionQuietly(sessionId);
+                    } else {
+                        const nextPrefix = computeNextConfirmedPrefix({
+                            dialogueEntries: currentPlan.dialogueEntries,
+                            assistantText: fullText,
+                            assistantName
+                        });
+                        sessionEntry.confirmedPrefixCount = nextPrefix.confirmedPrefixCount;
+                        sessionEntry.confirmedPrefixHash = nextPrefix.confirmedPrefixHash;
+                        sessionEntry.updatedAt = Date.now();
+                        sessionEntry.busy = false;
+                    }
+
+                    return {
+                        turnId,
+                        sessionId,
+                        sessionReused,
+                        modelId: activeModelId,
+                        content: fullText,
+                        reasoning: fullReasoning,
+                        usage,
+                        stopReason
+                    };
+                } catch (error) {
+                    sessionEntry.busy = false;
+                    if (!error?.cancelled) {
+                        this.sessions.delete(key);
+                        await this._closeSessionQuietly(sessionId);
+                    }
+                    if (isAuthError(error)) {
+                        this.lastAuthOkAt = 0;
+                        error.statusCode = 401;
+                    }
+                    throw error;
+                } finally {
+                    clearTimeout(idleTimer);
+                    clearTimeout(cancelGraceTimer);
+                    clearInterval(logWatchTimer);
+                    forceSettlePrompt = null;
+                    signal?.removeEventListener('abort', onAbort);
+                    this.activeTurnsBySession.delete(sessionId);
+                    this.activeTurnsById.delete(turnId);
+                }
+            };
+
+            try {
+                return await executeWithPlan(plan);
+            } catch (error) {
+                if (plan.mode === 'reuse' && isSessionNotFoundError(error) && !signal?.aborted) {
+                    this.sessions.delete(key);
+                    const freshPlan = planAcpTurn({ messages, previousSession: null, resetSession: true });
+                    return await executeWithPlan(freshPlan);
+                }
+                throw error;
+            }
+        } finally {
+            this._inFlightConversations.delete(key);
+            this._pendingTurns = Math.max(0, this._pendingTurns - 1);
+            this.lastActivityAt = Date.now();
+            releaseQueue();
+        }
+    }
+
+    async dispose() {
+        this.disposed = true;
+        this.cancelInteractiveLogin();
+        for (const [, entry] of this.sessions.entries()) {
+            await this._closeSessionQuietly(entry.sessionId);
+        }
+        this.sessions.clear();
+        this._cleanupProcessState(new Error('ACP Runtime 已关闭'));
+    }
+}

@@ -1,0 +1,11 @@
+{
+    "display_name": "Google Antigravity ACP",
+    "loading_order": 1,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "WLGH01",
+    "version": "1.0.0",
+    "homePage": "https://github.com/WLGH01/ST-ACP"
+}

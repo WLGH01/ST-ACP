@@ -290,6 +290,8 @@ export async function init(router, options = {}) {
                     assistantName: body.assistantName,
                     resetSession: Boolean(body.resetSession),
                     deduplicateTrailingNotes: Boolean(body.deduplicateTrailingNotes),
+                    trailingDedupMode: String(body.trailingDedupMode || ''),
+                    trailingRefreshInterval: Number(body.trailingRefreshInterval) || 0,
                     timeoutMs: body.timeoutMs,
                     signal: controller.signal,
                     onEvent: (event) => {
@@ -342,6 +344,8 @@ export async function init(router, options = {}) {
                 assistantName: body.assistantName,
                 resetSession: Boolean(body.resetSession),
                 deduplicateTrailingNotes: Boolean(body.deduplicateTrailingNotes),
+                trailingDedupMode: String(body.trailingDedupMode || ''),
+                trailingRefreshInterval: Number(body.trailingRefreshInterval) || 0,
                 timeoutMs: body.timeoutMs,
                 signal: controller.signal
             });

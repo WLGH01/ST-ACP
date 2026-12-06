@@ -25,6 +25,8 @@ const DEFAULT_SETTINGS = Object.freeze({
     allowQuietTasks: false,
     defaultReasoningEffort: '',
     deduplicateTrailingNotes: false,
+    trailingDedupMode: 'off',
+    trailingRefreshInterval: 5,
     autoRolloverEnabled: false,
     rolloverFloorInterval: 30,
     rolloverKeepFloors: 4,
@@ -50,6 +52,7 @@ const state = {
     error: '',
     lastSessionId: '',
     lastSessionReused: false,
+    lastUsage: null,
     pendingAuthUrl: '',
     pendingLoginSessionId: '',
     pendingAuthMessage: ''
@@ -74,6 +77,14 @@ const getExtSettings = () => {
     if (typeof target.allowQuietTasks !== 'boolean') target.allowQuietTasks = false;
     if (typeof target.defaultReasoningEffort !== 'string') target.defaultReasoningEffort = '';
     if (typeof target.deduplicateTrailingNotes !== 'boolean') target.deduplicateTrailingNotes = false;
+    if (!['off', 'balanced', 'full'].includes(String(target.trailingDedupMode || ''))) {
+        target.trailingDedupMode = target.deduplicateTrailingNotes ? 'full' : 'off';
+    }
+    if (!Number.isFinite(Number(target.trailingRefreshInterval)) || Number(target.trailingRefreshInterval) < 0) {
+        target.trailingRefreshInterval = DEFAULT_SETTINGS.trailingRefreshInterval;
+    } else {
+        target.trailingRefreshInterval = Math.max(0, Math.min(50, Math.round(Number(target.trailingRefreshInterval))));
+    }
     if (typeof target.autoRolloverEnabled !== 'boolean') target.autoRolloverEnabled = false;
     if (!Number.isFinite(Number(target.rolloverFloorInterval)) || Number(target.rolloverFloorInterval) < 4) {
         target.rolloverFloorInterval = DEFAULT_SETTINGS.rolloverFloorInterval;
@@ -176,6 +187,18 @@ if (!window.__ST_ACP_FETCH_PATCHED__) {
             state.lastSessionId = String(info?.sessionId || '');
             state.lastSessionReused = Boolean(info?.reused);
             renderAllPanels();
+        },
+        onUsageEvent: (usage) => {
+            const promptTokens = Number(usage?.prompt_tokens || 0);
+            const cachedTokens = Number(usage?.prompt_tokens_details?.cached_tokens || 0);
+            if (promptTokens > 0) {
+                state.lastUsage = {
+                    promptTokens,
+                    cachedTokens,
+                    hitRatePct: Math.round((cachedTokens / promptTokens) * 1000) / 10
+                };
+                renderAllPanels();
+            }
         },
         onStatusError: (msg) => {
             state.error = msg;
@@ -736,6 +759,9 @@ const renderControlCardHtml = (scope) => {
     const sessionLine = state.lastSessionId
         ? ` · 当前对话会话：<code>${escapeHtml(state.lastSessionId.slice(0, 12))}</code>（${state.lastSessionReused ? '已复用缓存' : '新会话'}）`
         : '';
+    const cacheLine = state.lastUsage
+        ? ` · 最近缓存命中率：<b>${escapeHtml(state.lastUsage.hitRatePct)}%</b>（缓存 ${escapeHtml(state.lastUsage.cachedTokens.toLocaleString())} / 输入 ${escapeHtml(state.lastUsage.promptTokens.toLocaleString())} tokens）`
+        : '';
 
     const ctx = getContextSafe();
     const visibleFloors = Array.isArray(ctx?.chat) ? ctx.chat.filter(m => m && !m.is_system).length : 0;
@@ -760,7 +786,7 @@ const renderControlCardHtml = (scope) => {
             </div>
             <div class="st-acp-meta">
                 容器内直跑未修改官方 <code>agy acp --stdio</code>，零 OpenAI 代理、不提取 OAuth Token、完全兼容酒馆预设 / 世界书 / 正则 / 思考折叠 / 连接配置文件。
-                ${state.runtimeName ? `<br>Runtime: <code>${escapeHtml(state.runtimeName)} ${escapeHtml(state.runtimeVersion)}</code>` : ''}${sessionLine}
+                ${state.runtimeName ? `<br>Runtime: <code>${escapeHtml(state.runtimeName)} ${escapeHtml(state.runtimeVersion)}</code>` : ''}${sessionLine}${cacheLine}
             </div>
             ${state.error ? `<div class="st-acp-error-box">${escapeHtml(state.error)}</div>` : ''}
             ${quotaHtml}
@@ -775,10 +801,24 @@ const renderControlCardHtml = (scope) => {
                 <input type="checkbox" data-acp-check="block-quiet" ${settings.allowQuietTasks ? '' : 'checked'}>
                 <span><b>仅主对话走 ACP（拦截后台 quiet 请求，推荐保持开启）</b><br><small style="opacity:0.75;">开启后将拦截 AutoSummarizer 等后台自动任务走 ACP，降低消费级 OAuth 风控风险（酒馆「Test Message」不受影响）。</small></span>
             </label>
-            <label class="st-acp-toggle-row">
-                <input type="checkbox" data-acp-check="dedup-trailing" ${settings.deduplicateTrailingNotes ? 'checked' : ''}>
-                <span><b>启用增量尾注去重（b93f241 缓存优化）</b><br><small style="opacity:0.75;">默认关闭。开启后复用会话时自动跳过同会话已发送过的静态后置规则与深度注入，仅下发动态变更内容（长对话建议配合下方「分代总结开新会话」防失忆）。</small></span>
-            </label>
+            <div class="st-acp-rollover-box">
+                <div class="st-acp-rollover-head">
+                    <b>尾注缓存命中率控制（b93f241 去重档位）</b>
+                    <span class="st-acp-rollover-stat">${settings.trailingDedupMode === 'off' ? '关闭去重（最稳防失忆）' : (settings.trailingDedupMode === 'balanced' ? '均衡保活（兼顾命中率与破限/格式）' : '极限去重（最高命中率）')}</span>
+                </div>
+                <div class="st-acp-rollover-inputs" style="margin-top:4px;">
+                    <label>尾注去重模式
+                        <select class="text_pole" data-acp-select="trailing-dedup-mode">
+                            <option value="off" ${settings.trailingDedupMode === 'off' ? 'selected' : ''}>关闭（每轮全发静态尾注 · 约64%命中，最稳）</option>
+                            <option value="balanced" ${settings.trailingDedupMode === 'balanced' ? 'selected' : ''}>均衡保活（跳过长规则，保留短格式/破限锚点 · 推荐）</option>
+                            <option value="full" ${settings.trailingDedupMode === 'full' ? 'selected' : ''}>极限缓存（仅发动态项 · 最高90%+，需配自动总结）</option>
+                        </select>
+                    </label>
+                    <label>每隔 N 轮重申 1 次完整尾注（0 = 本会话不重申）
+                        <input type="number" min="0" max="50" step="1" class="text_pole" data-acp-input="trailing-refresh-interval" value="${escapeHtml(settings.trailingRefreshInterval)}" ${settings.trailingDedupMode === 'off' ? 'disabled' : ''}>
+                    </label>
+                </div>
+            </div>
             <div class="st-acp-rollover-box">
                 <div class="st-acp-rollover-head">
                     <b>长会话分代总结与无缝新会话（保留同窗聊天记录）</b>
@@ -859,11 +899,24 @@ const bindCardEvents = (container) => {
         });
     }
 
-    const dedupToggle = container.querySelector('[data-acp-check="dedup-trailing"]');
-    if (dedupToggle) {
-        dedupToggle.addEventListener('change', () => {
+    const dedupModeSelect = container.querySelector('[data-acp-select="trailing-dedup-mode"]');
+    if (dedupModeSelect) {
+        dedupModeSelect.addEventListener('change', () => {
             const s = getExtSettings();
-            s.deduplicateTrailingNotes = Boolean(dedupToggle.checked);
+            const val = ['off', 'balanced', 'full'].includes(dedupModeSelect.value) ? dedupModeSelect.value : 'off';
+            s.trailingDedupMode = val;
+            s.deduplicateTrailingNotes = val !== 'off';
+            saveExtSettings();
+            renderAllPanels();
+        });
+    }
+
+    const trailingRefreshInput = container.querySelector('[data-acp-input="trailing-refresh-interval"]');
+    if (trailingRefreshInput) {
+        trailingRefreshInput.addEventListener('change', () => {
+            const s = getExtSettings();
+            const parsed = Math.round(Number(trailingRefreshInput.value));
+            s.trailingRefreshInterval = Number.isFinite(parsed) ? Math.max(0, Math.min(50, parsed)) : 0;
             saveExtSettings();
             renderAllPanels();
         });
@@ -1015,6 +1068,7 @@ const mountUi = () => {
             eventSource.on(eventTypes.CHAT_CHANGED, () => {
                 state.lastSessionId = '';
                 state.lastSessionReused = false;
+                state.lastUsage = null;
                 renderAllPanels();
             });
         }

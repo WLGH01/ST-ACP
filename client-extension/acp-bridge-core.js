@@ -236,7 +236,7 @@ const makeJsonResponse = (obj, status = 200) => new Response(JSON.stringify(obj)
  * 将原生 `/api/plugins/antigravity-acp/chat` 的 SSE 流转换为 SillyTavern 前端
  * `CUSTOM` Chat Completion 解析器原生识别的 SSE 流（支持 reasoning_content / content / usage / [DONE]）。
  */
-export const adaptAcpSseToStStream = (acpResponse, { model = '', turnId = '', signal = null, onSession, onFinally } = {}) => {
+export const adaptAcpSseToStStream = (acpResponse, { model = '', turnId = '', signal = null, onSession, onUsage, onFinally } = {}) => {
     const encoder = new TextEncoder();
     const decoder = new TextDecoder();
     const reader = acpResponse.body.getReader();
@@ -313,11 +313,17 @@ export const adaptAcpSseToStStream = (acpResponse, { model = '', turnId = '', si
                     return;
                 }
                 if (eventName === 'usage') {
-                    if (payload.usage) lastUsage = payload.usage;
+                    if (payload.usage) {
+                        lastUsage = payload.usage;
+                        onUsage?.(payload.usage);
+                    }
                     return;
                 }
                 if (eventName === 'done') {
-                    if (payload.usage) lastUsage = payload.usage;
+                    if (payload.usage) {
+                        lastUsage = payload.usage;
+                        onUsage?.(payload.usage);
+                    }
                     if (payload.modelId) activeModel = String(payload.modelId);
                     enqueueChunk({
                         id: `acp-${turnId}`,
@@ -402,10 +408,11 @@ export const createStAcpFetchInterceptor = ({
     originalFetch,
     pluginBase = ACP_PLUGIN_BASE,
     getHeaders = () => ({ 'Content-Type': 'application/json' }),
-    getSettings = () => ({ allowQuietTasks: false, defaultReasoningEffort: '', deduplicateTrailingNotes: false }),
+    getSettings = () => ({ allowQuietTasks: false, defaultReasoningEffort: '', deduplicateTrailingNotes: false, trailingDedupMode: 'off', trailingRefreshInterval: 0 }),
     getConversationKey = () => 'default',
     getRolloverSummary = () => '',
     onSessionEvent = null,
+    onUsageEvent = null,
     onStatusError = null
 }) => {
     const buildHeaders = (initHeaders) => {
@@ -529,6 +536,8 @@ export const createStAcpFetchInterceptor = ({
                     assistantName: String(payload.char_name || ''),
                     resetSession: Boolean(isQuiet || isTest),
                     deduplicateTrailingNotes: Boolean(settings.deduplicateTrailingNotes),
+                    trailingDedupMode: String(settings.trailingDedupMode || ''),
+                    trailingRefreshInterval: Number(settings.trailingRefreshInterval) || 0,
                     stream
                 }),
                 signal: init?.signal
@@ -552,6 +561,9 @@ export const createStAcpFetchInterceptor = ({
                     onSession: (info) => {
                         if (!isQuiet && !isTest) onSessionEvent?.(info);
                     },
+                    onUsage: (usage) => {
+                        if (!isQuiet && !isTest) onUsageEvent?.(usage);
+                    },
                     onFinally: () => {
                         init?.signal?.removeEventListener('abort', onAbort);
                     }
@@ -569,6 +581,9 @@ export const createStAcpFetchInterceptor = ({
                     reused: Boolean(data.sessionReused),
                     modelId: data.modelId || payload.model || ''
                 });
+            }
+            if (!isQuiet && !isTest && data?.usage) {
+                onUsageEvent?.(data.usage);
             }
 
             const message = {

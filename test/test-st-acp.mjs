@@ -666,6 +666,50 @@ try {
 
         const p3Off = planAcpTurn({ messages: msgsTurn3, previousSession: sess2, deduplicateTrailingNotes: false });
         assert.ok(p3Off.promptBlocks[0].text.includes('静态后置规则：字数与格式要求'));
+
+        // balanced 模式：跳过长静态壁垒，保留 <=900 字短锚点或 <FORMAT>，并按 trailingRefreshInterval 定期刷新
+        const longWall = { role: 'system', content: '长静态铁律壁垒：' + '详细规则内容。'.repeat(180) };
+        const shortAnchor = { role: 'system', content: '<FORMAT>\n<thinking></thinking><content></content>\n</FORMAT>' };
+        const bp1 = planAcpTurn({
+            messages: [leadingSys, { role: 'user', content: 't1' }, longWall, shortAnchor, { role: 'system', content: 'R1=10' }],
+            trailingDedupMode: 'balanced',
+            trailingRefreshInterval: 2
+        });
+        const bc1 = computeNextConfirmedPrefix({ dialogueEntries: bp1.dialogueEntries, assistantText: 'r1' });
+        const bs1 = {
+            sessionId: 'sess-bal',
+            systemHash: bp1.systemHash,
+            confirmedPrefixCount: bc1.confirmedPrefixCount,
+            confirmedPrefixHash: bc1.confirmedPrefixHash,
+            sentSystemNoteHashes: bp1.sentSystemNoteHashes,
+            reuseTurnsSinceTrailingRefresh: bp1.reuseTurnsSinceTrailingRefresh
+        };
+        const bp2 = planAcpTurn({
+            messages: [leadingSys, { role: 'user', content: 't1' }, { role: 'assistant', content: 'r1' }, { role: 'user', content: 't2' }, longWall, shortAnchor, { role: 'system', content: 'R1=20' }],
+            previousSession: bs1,
+            trailingDedupMode: 'balanced',
+            trailingRefreshInterval: 2
+        });
+        assert.ok(!bp2.promptBlocks[0].text.includes('长静态铁律壁垒'), 'balanced 模式在非刷新轮应跳过超长静态规则');
+        assert.ok(bp2.promptBlocks[0].text.includes('<FORMAT>'), 'balanced 模式应始终保留短核心格式锚点');
+        assert.equal(bp2.reuseTurnsSinceTrailingRefresh, 1);
+
+        const bc2 = computeNextConfirmedPrefix({ dialogueEntries: bp2.dialogueEntries, assistantText: 'r2' });
+        const bp3 = planAcpTurn({
+            messages: [leadingSys, { role: 'user', content: 't1' }, { role: 'assistant', content: 'r1' }, { role: 'user', content: 't2' }, { role: 'assistant', content: 'r2' }, { role: 'user', content: 't3' }, longWall, shortAnchor, { role: 'system', content: 'R1=30' }],
+            previousSession: {
+                sessionId: 'sess-bal',
+                systemHash: bp2.systemHash,
+                confirmedPrefixCount: bc2.confirmedPrefixCount,
+                confirmedPrefixHash: bc2.confirmedPrefixHash,
+                sentSystemNoteHashes: bp2.sentSystemNoteHashes,
+                reuseTurnsSinceTrailingRefresh: bp2.reuseTurnsSinceTrailingRefresh
+            },
+            trailingDedupMode: 'balanced',
+            trailingRefreshInterval: 2
+        });
+        assert.ok(bp3.promptBlocks[0].text.includes('长静态铁律壁垒'), '达到 trailingRefreshInterval 刷新轮应重新下发完整尾注防失忆');
+        assert.equal(bp3.reuseTurnsSinceTrailingRefresh, 0);
     });
 
     check('collectRolloverPlan / buildRolloverSummaryMessages / injectRolloverSummaryIntoMessages 纯函数正确性', () => {
@@ -726,12 +770,14 @@ try {
         let dedupFlag = false;
         let currentSummary = '';
         const events = [];
+        const usageEvents = [];
         const e2eFetch = createStAcpFetchInterceptor({
             originalFetch: baseFetch,
-            getSettings: () => ({ allowQuietTasks: false, defaultReasoningEffort: 'high', deduplicateTrailingNotes: dedupFlag }),
+            getSettings: () => ({ allowQuietTasks: false, defaultReasoningEffort: 'high', deduplicateTrailingNotes: dedupFlag, trailingDedupMode: dedupFlag ? 'full' : 'off', trailingRefreshInterval: 0 }),
             getConversationKey: () => 'char::101::rollover-e2e',
             getRolloverSummary: () => currentSummary,
-            onSessionEvent: (ev) => events.push(ev)
+            onSessionEvent: (ev) => events.push(ev),
+            onUsageEvent: (u) => usageEvents.push(u)
         });
 
         const staticPost = 'E2E长篇后置规则_勿重复';
@@ -834,6 +880,8 @@ try {
         assert.ok(logs[2].promptText.includes(staticPost), '关闭去重后第 3 轮应立即恢复发送静态后置规则');
         assert.ok(logs[3].promptText.includes('归档前情：旅人与老板娘初识并约定前往北境。'), '新会话应携带前情总结');
         assert.ok(logs[3].promptText.includes(staticPost), '新建会话首轮应重新注入完整后置规则防失忆');
+        assert.equal(usageEvents.length, 4, '应将每轮 usage 事件回传前端以计算实时缓存命中率');
+        assert.equal(usageEvents[0].prompt_tokens_details.cached_tokens, 60);
     });
 } finally {
     await plugin.exit();

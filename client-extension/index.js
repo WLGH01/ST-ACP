@@ -732,7 +732,6 @@ const renderControlCardHtml = (scope) => {
                     </div>
                 `).join('')}
             </div>
-            <div class="st-acp-quota-note">额度通过官方 CLI <code>agy usage --json</code> 获取（非 ACP 协议字段，服务端缓存 60 秒，点击「刷新状态与额度」强制更新）。</div>
         `
         : '';
 
@@ -756,92 +755,95 @@ const renderControlCardHtml = (scope) => {
         `
         : '';
 
-    const sessionLine = state.lastSessionId
-        ? ` · 当前对话会话：<code>${escapeHtml(state.lastSessionId.slice(0, 12))}</code>（${state.lastSessionReused ? '已复用缓存' : '新会话'}）`
-        : '';
-    const cacheLine = state.lastUsage
-        ? ` · 最近缓存命中率：<b>${escapeHtml(state.lastUsage.hitRatePct)}%</b>（缓存 ${escapeHtml(state.lastUsage.cachedTokens.toLocaleString())} / 输入 ${escapeHtml(state.lastUsage.promptTokens.toLocaleString())} tokens）`
-        : '';
+    const metaParts = [];
+    if (state.runtimeName) metaParts.push(`<code>${escapeHtml(state.runtimeName)} ${escapeHtml(state.runtimeVersion)}</code>`);
+    if (state.lastSessionId) metaParts.push(`会话 <code>${escapeHtml(state.lastSessionId.slice(0, 10))}</code> · ${state.lastSessionReused ? '已复用' : '新会话'}`);
+    if (state.lastUsage) metaParts.push(`命中率 <b>${escapeHtml(state.lastUsage.hitRatePct)}%</b>`);
 
     const ctx = getContextSafe();
     const visibleFloors = Array.isArray(ctx?.chat) ? ctx.chat.filter(m => m && !m.is_system).length : 0;
     const rollover = getChatRolloverState();
     const rolloverSummaryStatus = rollover.summary
-        ? `已有前情总结（${rollover.summary.length} 字 · 已累计归档 ${rollover.summarizedFloors} 楼）`
-        : `暂无前情总结（当前可见未归档：${visibleFloors} 楼）`;
+        ? `已归档 ${rollover.summarizedFloors} · 待归档 ${visibleFloors} 楼`
+        : `待归档 ${visibleFloors} 楼`;
+    const dedupStatusText = state.lastUsage
+        ? `命中率 ${escapeHtml(state.lastUsage.hitRatePct)}%`
+        : (settings.trailingDedupMode === 'off' ? '未开启' : (settings.trailingDedupMode === 'balanced' ? '均衡保活' : '极限缓存'));
 
     return `
         <div class="st-acp-card" data-acp-scope="${escapeHtml(scope)}">
             <div class="st-acp-header">
                 <div class="st-acp-title-row">
-                    <b>Google Antigravity ACP（原生直连）</b>
+                    <b>Google Antigravity ACP</b>
                     <span class="st-acp-badge ${badgeClass}">${escapeHtml(badgeText)}</span>
                     ${state.tierName ? `<span class="st-acp-badge tier">${escapeHtml(state.tierName)}</span>` : ''}
                 </div>
                 <div class="st-acp-actions" style="margin:0;">
-                    ${scope === 'ext' ? `<div class="menu_button" data-acp-action="switch-acp" title="自动切换到 Chat Completion → Custom 并填入 ACP 接入点"><i class="fa-solid fa-bolt"></i> 一键启用 ACP</div>` : ''}
-                    <div class="menu_button" data-acp-action="refresh"><i class="fa-solid fa-rotate"></i> 刷新状态与额度</div>
+                    ${scope === 'ext' ? `<div class="menu_button" data-acp-action="switch-acp" title="切换到 Chat Completion → Custom 并填入 ACP 接入点"><i class="fa-solid fa-bolt"></i> 一键启用</div>` : ''}
+                    <div class="menu_button" data-acp-action="refresh" title="刷新连接状态与剩余额度（额度缓存 60 秒）"><i class="fa-solid fa-rotate"></i> 刷新额度</div>
                     <div class="menu_button" data-acp-action="reset-session" title="清空当前对话缓存的 ACP 会话"><i class="fa-solid fa-broom"></i> 重置会话</div>
                 </div>
             </div>
-            <div class="st-acp-meta">
-                容器内直跑未修改官方 <code>agy acp --stdio</code>，零 OpenAI 代理、不提取 OAuth Token、完全兼容酒馆预设 / 世界书 / 正则 / 思考折叠 / 连接配置文件。
-                ${state.runtimeName ? `<br>Runtime: <code>${escapeHtml(state.runtimeName)} ${escapeHtml(state.runtimeVersion)}</code>` : ''}${sessionLine}${cacheLine}
-            </div>
+            ${metaParts.length ? `<div class="st-acp-meta">${metaParts.join(' · ')}</div>` : ''}
             ${state.error ? `<div class="st-acp-error-box">${escapeHtml(state.error)}</div>` : ''}
             ${quotaHtml}
             <div class="st-acp-actions">
                 <select class="text_pole" data-acp-select="auth-method">${authOptionsHtml}</select>
-                <div class="menu_button" data-acp-action="login-code"><i class="fa-solid fa-key"></i> ${state.authenticated ? '重新授权（授权码）' : '授权码方式登录（Unraid / Docker）'}</div>
+                <div class="menu_button" data-acp-action="login-code"><i class="fa-solid fa-key"></i> ${state.authenticated ? '重新授权' : '授权码登录'}</div>
                 <div class="menu_button" data-acp-action="login-auto">${state.authenticated ? '验证授权' : '直接登录'}</div>
-                ${state.authenticated ? `<div class="menu_button" data-acp-action="logout"><i class="fa-solid fa-right-from-bracket"></i> 退出登录</div>` : ''}
+                ${state.authenticated ? `<div class="menu_button" data-acp-action="logout"><i class="fa-solid fa-right-from-bracket"></i> 退出</div>` : ''}
             </div>
             ${loginBoxHtml}
-            <label class="st-acp-toggle-row">
-                <input type="checkbox" data-acp-check="block-quiet" ${settings.allowQuietTasks ? '' : 'checked'}>
-                <span><b>仅主对话走 ACP（拦截后台 quiet 请求，推荐保持开启）</b><br><small style="opacity:0.75;">开启后将拦截 AutoSummarizer 等后台自动任务走 ACP，降低消费级 OAuth 风控风险（酒馆「Test Message」不受影响）。</small></span>
+            <label class="st-acp-toggle-row" title="开启后将拦截 AutoSummarizer 等后台 quiet 请求，仅允许主对话走 ACP">
+                <span class="st-acp-toggle-label"><b>仅主对话走 ACP</b><span class="st-acp-muted-tag">拦截后台任务</span></span>
+                <span class="st-acp-switch-wrap">
+                    <input type="checkbox" class="st-acp-switch-input" data-acp-check="block-quiet" ${settings.allowQuietTasks ? '' : 'checked'}>
+                    <span class="st-acp-switch"></span>
+                </span>
             </label>
             <div class="st-acp-rollover-box">
                 <div class="st-acp-rollover-head">
-                    <b>尾注缓存命中率控制（b93f241 去重档位）</b>
-                    <span class="st-acp-rollover-stat">${settings.trailingDedupMode === 'off' ? '关闭去重（最稳防失忆）' : (settings.trailingDedupMode === 'balanced' ? '均衡保活（兼顾命中率与破限/格式）' : '极限去重（最高命中率）')}</span>
+                    <b>尾注去重</b>
+                    <span class="st-acp-rollover-stat">${dedupStatusText}</span>
                 </div>
-                <div class="st-acp-rollover-inputs" style="margin-top:4px;">
-                    <label>尾注去重模式
-                        <select class="text_pole" data-acp-select="trailing-dedup-mode">
-                            <option value="off" ${settings.trailingDedupMode === 'off' ? 'selected' : ''}>关闭（每轮全发静态尾注 · 约64%命中，最稳）</option>
-                            <option value="balanced" ${settings.trailingDedupMode === 'balanced' ? 'selected' : ''}>均衡保活（跳过长规则，保留短格式/破限锚点 · 推荐）</option>
-                            <option value="full" ${settings.trailingDedupMode === 'full' ? 'selected' : ''}>极限缓存（仅发动态项 · 最高90%+，需配自动总结）</option>
-                        </select>
-                    </label>
-                    <label>每隔 N 轮重申 1 次完整尾注（0 = 本会话不重申）
-                        <input type="number" min="0" max="50" step="1" class="text_pole" data-acp-input="trailing-refresh-interval" value="${escapeHtml(settings.trailingRefreshInterval)}" ${settings.trailingDedupMode === 'off' ? 'disabled' : ''}>
-                    </label>
+                <div class="st-acp-seg">
+                    <button type="button" class="st-acp-seg-btn ${settings.trailingDedupMode === 'off' ? 'is-active' : ''}" data-acp-dedup-mode="off" title="每轮全发静态尾注，最稳过审">关闭</button>
+                    <button type="button" class="st-acp-seg-btn ${settings.trailingDedupMode === 'balanced' ? 'is-active' : ''}" data-acp-dedup-mode="balanced" title="跳过长规则，保留短格式与破限锚点">均衡 · 推荐</button>
+                    <button type="button" class="st-acp-seg-btn ${settings.trailingDedupMode === 'full' ? 'is-active' : ''}" data-acp-dedup-mode="full" title="仅发动态项，最高缓存命中率">极限</button>
                 </div>
+                ${settings.trailingDedupMode !== 'off' ? `
+                    <div class="st-acp-inline-input">
+                        <span title="0 表示本会话不定期重申">每几轮重申完整尾注（0=不重申）</span>
+                        <input type="number" min="0" max="50" step="1" class="text_pole" data-acp-input="trailing-refresh-interval" value="${escapeHtml(settings.trailingRefreshInterval)}">
+                    </div>
+                ` : ''}
             </div>
             <div class="st-acp-rollover-box">
                 <div class="st-acp-rollover-head">
-                    <b>长会话分代总结与无缝新会话（保留同窗聊天记录）</b>
+                    <b>长会话总结</b>
                     <span class="st-acp-rollover-stat">${escapeHtml(rolloverSummaryStatus)}</span>
                 </div>
-                <div class="st-acp-actions">
-                    <div class="menu_button ${state.rolloverBusy ? 'disabled' : ''}" data-acp-action="manual-rollover">
-                        <i class="fa-solid fa-file-pen"></i> ${state.rolloverBusy ? '正在总结中...' : '手动总结并开新会话'}
+                <div class="st-acp-rollover-top">
+                    <div class="st-acp-actions" style="margin:0;">
+                        <div class="menu_button ${state.rolloverBusy ? 'disabled' : ''}" data-acp-action="manual-rollover">
+                            <i class="fa-solid fa-file-pen"></i> ${state.rolloverBusy ? '总结中...' : '立即总结'}
+                        </div>
+                        <div class="menu_button" data-acp-action="edit-summary">
+                            <i class="fa-solid fa-scroll"></i> 前情总结
+                        </div>
                     </div>
-                    <div class="menu_button" data-acp-action="edit-summary">
-                        <i class="fa-solid fa-scroll"></i> 查看/编辑前情总结
-                    </div>
+                    <label class="st-acp-switch-wrap is-inline" title="满设定楼层后自动静默总结并开启新 ACP 会话（界面仍保留完整聊天记录）">
+                        <span><b>自动总结</b></span>
+                        <input type="checkbox" class="st-acp-switch-input" data-acp-check="auto-rollover" ${settings.autoRolloverEnabled ? 'checked' : ''}>
+                        <span class="st-acp-switch"></span>
+                    </label>
                 </div>
-                <label class="st-acp-toggle-row" style="margin-top:4px;">
-                    <input type="checkbox" data-acp-check="auto-rollover" ${settings.autoRolloverEnabled ? 'checked' : ''}>
-                    <span><b>满设定楼层自动静默总结并无缝切换新 ACP 会话</b><br><small style="opacity:0.75;">留在当前同一个酒馆聊天框内（旧楼自动设为对 AI 隐藏但仍可上滑阅读），将前情总结同步到新 ACP 上下文开头，完全不断层。</small></span>
-                </label>
-                <div class="st-acp-rollover-inputs">
-                    <label>触发楼层阈值（可见楼数）<input type="number" min="4" max="500" step="1" class="text_pole" data-acp-input="rollover-interval" value="${escapeHtml(settings.rolloverFloorInterval)}"></label>
-                    <label>新会话保留最近原文（楼数）<input type="number" min="0" max="20" step="1" class="text_pole" data-acp-input="rollover-keep" value="${escapeHtml(settings.rolloverKeepFloors)}"></label>
+                <div class="st-acp-rollover-inputs" style="${settings.autoRolloverEnabled ? '' : 'grid-template-columns:1fr;'}">
+                    ${settings.autoRolloverEnabled ? `<label>触发楼数<input type="number" min="4" max="500" step="1" class="text_pole" data-acp-input="rollover-interval" value="${escapeHtml(settings.rolloverFloorInterval)}"></label>` : ''}
+                    <label>保留最近（楼）<input type="number" min="0" max="20" step="1" class="text_pole" data-acp-input="rollover-keep" value="${escapeHtml(settings.rolloverKeepFloors)}"></label>
                 </div>
                 <details class="st-acp-rollover-details">
-                    <summary>自定义总结提示词模板（留空使用内置结构化模板）</summary>
+                    <summary>自定义总结提示词</summary>
                     <textarea class="text_pole st-acp-prompt-textarea" data-acp-input="rollover-prompt" placeholder="${escapeHtml(DEFAULT_ROLLOVER_SUMMARY_PROMPT)}">${escapeHtml(settings.rolloverSummaryPrompt)}</textarea>
                 </details>
             </div>
@@ -899,17 +901,18 @@ const bindCardEvents = (container) => {
         });
     }
 
-    const dedupModeSelect = container.querySelector('[data-acp-select="trailing-dedup-mode"]');
-    if (dedupModeSelect) {
-        dedupModeSelect.addEventListener('change', () => {
+    container.querySelectorAll('[data-acp-dedup-mode]').forEach((btn) => {
+        btn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            const mode = btn.getAttribute('data-acp-dedup-mode');
+            const val = ['off', 'balanced', 'full'].includes(mode) ? mode : 'off';
             const s = getExtSettings();
-            const val = ['off', 'balanced', 'full'].includes(dedupModeSelect.value) ? dedupModeSelect.value : 'off';
             s.trailingDedupMode = val;
             s.deduplicateTrailingNotes = val !== 'off';
             saveExtSettings();
             renderAllPanels();
         });
-    }
+    });
 
     const trailingRefreshInput = container.querySelector('[data-acp-input="trailing-refresh-interval"]');
     if (trailingRefreshInput) {

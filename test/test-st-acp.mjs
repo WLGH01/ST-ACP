@@ -21,12 +21,18 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import plugin from '../server-plugin/index.mjs';
+import { computeNextConfirmedPrefix, planAcpTurn } from '../server-plugin/acp-message-adapter.mjs';
 import { AcpRuntimeBridge } from '../server-plugin/acp-runtime.mjs';
 import {
     ACP_SENTINEL_URL,
+    ROLLOVER_SUMMARY_MARKER,
+    buildRolloverSummaryMessages,
+    collectRolloverPlan,
     createStAcpFetchInterceptor,
+    injectRolloverSummaryIntoMessages,
     isAcpSentinelUrl,
-    isTestMessageRequest
+    isTestMessageRequest,
+    stripRolloverThinkingArtifacts
 } from '../client-extension/acp-bridge-core.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -109,7 +115,9 @@ const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'st-acp-test-'));
 const mockAcpScript = path.join(tmpDir, 'mock-acp.mjs');
 const mockLoginScript = path.join(tmpDir, 'mock-login.mjs');
 const usageCounterFile = path.join(tmpDir, 'usage-count.txt');
+const promptLogFile = path.join(tmpDir, 'prompt-log.jsonl');
 await fs.writeFile(usageCounterFile, '0', 'utf8');
+await fs.writeFile(promptLogFile, '', 'utf8');
 
 await fs.writeFile(mockAcpScript, `
 import fs from 'node:fs';
@@ -119,6 +127,7 @@ import readline from 'node:readline';
 const home = process.env.HOME || process.env.USERPROFILE || '';
 const flagFile = path.join(home, '.gemini', 'mock-authed');
 const usageCounterFile = ${JSON.stringify(usageCounterFile)};
+const promptLogFile = ${JSON.stringify(promptLogFile)};
 
 if (process.argv.includes('usage') && process.argv.includes('--json')) {
     const count = Number(fs.readFileSync(usageCounterFile, 'utf8')) + 1;
@@ -218,6 +227,7 @@ rl.on('line', (line) => {
     if (msg.method === 'session/prompt') {
         const sid = msg.params.sessionId;
         const promptText = String(msg.params.prompt?.[0]?.text || '');
+        fs.appendFileSync(promptLogFile, JSON.stringify({ sid, promptText }) + '\\n', 'utf8');
         if (promptText.includes('SLOW_CANCEL_TEST')) {
             send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { text: '思考中...' } } } });
             activeTimer = {
@@ -574,6 +584,256 @@ try {
             aborted = error?.name === 'AbortError';
         }
         assert.equal(aborted, true);
+    });
+
+    console.log('\n[4] b93f241 尾注去重开关与长会话分代总结（选项 B）');
+    check('planAcpTurn 根据 deduplicateTrailingNotes 开关切换全量重发与跨轮去重', () => {
+        const leadingSys = { role: 'system', content: '前置人设' };
+        const staticRule = { role: 'system', content: '静态后置规则：字数与格式要求' };
+        const depthRule = { role: 'system', content: '静态Depth1作者注释' };
+        const greenLore = { role: 'system', content: '绿灯世界书：龙城秘闻' };
+
+        const p1 = planAcpTurn({
+            messages: [
+                leadingSys,
+                { role: 'user', content: '开场白' },
+                { role: 'assistant', content: '欢迎。' },
+                depthRule,
+                { role: 'user', content: '第一句' },
+                staticRule,
+                { role: 'system', content: 'R1=11' }
+            ]
+        });
+        const n1 = computeNextConfirmedPrefix({ dialogueEntries: p1.dialogueEntries, assistantText: '第一句答复' });
+        const sess1 = {
+            sessionId: 'sess-toggle',
+            systemHash: p1.systemHash,
+            confirmedPrefixCount: n1.confirmedPrefixCount,
+            confirmedPrefixHash: n1.confirmedPrefixHash,
+            sentSystemNoteHashes: p1.sentSystemNoteHashes
+        };
+
+        const msgsTurn2 = [
+            leadingSys,
+            { role: 'user', content: '开场白' },
+            { role: 'assistant', content: '欢迎。' },
+            { role: 'user', content: '第一句' },
+            { role: 'assistant', content: '第一句答复' },
+            depthRule,
+            { role: 'user', content: '第二句' },
+            staticRule,
+            greenLore,
+            { role: 'system', content: 'R1=42' }
+        ];
+
+        // 开关关闭（默认）：保持全量下发尾注
+        const p2Off = planAcpTurn({ messages: msgsTurn2, previousSession: sess1, deduplicateTrailingNotes: false });
+        assert.equal(p2Off.mode, 'reuse');
+        assert.ok(p2Off.promptBlocks[0].text.includes('静态后置规则：字数与格式要求'));
+        assert.ok(p2Off.promptBlocks[0].text.includes('静态Depth1作者注释'));
+        assert.ok(p2Off.promptBlocks[0].text.includes('绿灯世界书：龙城秘闻'));
+
+        // 开关开启（b93f241 模式）：跳过已发静态规则，保留动态项与首次激活的绿灯世界书
+        const p2On = planAcpTurn({ messages: msgsTurn2, previousSession: sess1, deduplicateTrailingNotes: true });
+        assert.equal(p2On.mode, 'reuse');
+        assert.ok(!p2On.promptBlocks[0].text.includes('静态后置规则：字数与格式要求'));
+        assert.ok(!p2On.promptBlocks[0].text.includes('静态Depth1作者注释'));
+        assert.ok(p2On.promptBlocks[0].text.includes('绿灯世界书：龙城秘闻'));
+        assert.ok(p2On.promptBlocks[0].text.includes('R1=42'));
+
+        // 第 3 轮：已发过的绿灯世界书不再重复，且即使中间切回关闭也可立即恢复全量下发
+        const n2 = computeNextConfirmedPrefix({ dialogueEntries: p2On.dialogueEntries, assistantText: '第二句答复' });
+        const sess2 = {
+            sessionId: 'sess-toggle',
+            systemHash: p2On.systemHash,
+            confirmedPrefixCount: n2.confirmedPrefixCount,
+            confirmedPrefixHash: n2.confirmedPrefixHash,
+            sentSystemNoteHashes: p2On.sentSystemNoteHashes
+        };
+        const msgsTurn3 = [
+            ...msgsTurn2.slice(0, 5),
+            { role: 'user', content: '第二句' },
+            { role: 'assistant', content: '第二句答复' },
+            { role: 'user', content: '第三句' },
+            staticRule,
+            greenLore,
+            { role: 'system', content: 'R1=88' }
+        ];
+        const p3On = planAcpTurn({ messages: msgsTurn3, previousSession: sess2, deduplicateTrailingNotes: true });
+        assert.ok(!p3On.promptBlocks[0].text.includes('绿灯世界书：龙城秘闻'));
+        assert.ok(!p3On.promptBlocks[0].text.includes('静态后置规则：字数与格式要求'));
+        assert.ok(p3On.promptBlocks[0].text.includes('R1=88'));
+
+        const p3Off = planAcpTurn({ messages: msgsTurn3, previousSession: sess2, deduplicateTrailingNotes: false });
+        assert.ok(p3Off.promptBlocks[0].text.includes('静态后置规则：字数与格式要求'));
+    });
+
+    check('collectRolloverPlan / buildRolloverSummaryMessages / injectRolloverSummaryIntoMessages 纯函数正确性', () => {
+        const fakeChat = [
+            { is_user: false, is_system: true, mes: '已隐藏旧楼0' },
+            { is_user: true, is_system: false, mes: '第1楼用户' },
+            { is_user: false, is_system: false, mes: '<thinking>忽略思考</thinking><content>第2楼AI正文</content>' },
+            { is_user: true, is_system: false, mes: '第3楼用户' },
+            { is_user: false, is_system: false, mes: '第4楼AI' },
+            { is_user: true, is_system: false, mes: '刚刚发送的新用户消息5' }
+        ];
+
+        // 自动触发检查：排除最新用户消息后有 4 条，阈值 5 时不应触发，阈值 4 时应触发且保留最近 2 条原文
+        const notReady = collectRolloverPlan(fakeChat, { keepFloors: 2, triggerInterval: 5, excludeLastUserMessage: true });
+        assert.equal(notReady.shouldRollover, false);
+        assert.equal(notReady.priorVisibleCount, 4);
+
+        const readyAuto = collectRolloverPlan(fakeChat, { keepFloors: 2, triggerInterval: 4, excludeLastUserMessage: true });
+        assert.equal(readyAuto.shouldRollover, true);
+        assert.deepEqual(readyAuto.summarizeIndices, [1, 2]);
+        assert.deepEqual(readyAuto.retainedIndices, [3, 4]);
+
+        // 手动触发检查：不排除末尾消息
+        const manualPlan = collectRolloverPlan(fakeChat.slice(0, 5), { keepFloors: 2, triggerInterval: 0, excludeLastUserMessage: false, includeManual: true });
+        assert.equal(manualPlan.shouldRollover, true);
+        assert.deepEqual(manualPlan.summarizeIndices, [1, 2]);
+        assert.deepEqual(manualPlan.retainedIndices, [3, 4]);
+
+        const built = buildRolloverSummaryMessages({
+            existingSummary: '上一阶段主线：抵达龙城。',
+            messagesToSummarize: readyAuto.summarizeIndices.map(i => fakeChat[i]),
+            charName: '星澜',
+            userName: '旅人'
+        });
+        assert.equal(built[0].role, 'system');
+        assert.ok(built[1].content.includes('上一阶段主线：抵达龙城。'));
+        assert.ok(built[1].content.includes('第2楼AI正文'));
+        assert.ok(!built[1].content.includes('忽略思考'));
+        assert.equal(stripRolloverThinkingArtifacts('<thinking>私密推演</thinking><content>简洁总结</content>'), '简洁总结');
+
+        // 注入总结必须落在 leadingSystem（首条对话前），绝不落到 trailingSystemNotes 里
+        const injected = injectRolloverSummaryIntoMessages([
+            { role: 'system', content: '前置人设' },
+            { role: 'user', content: '第3楼用户' },
+            { role: 'system', content: '后置规则' }
+        ], '前情汇总：初遇星澜');
+        assert.equal(injected.length, 4);
+        assert.equal(injected[1].role, 'system');
+        assert.ok(injected[1].content.includes(ROLLOVER_SUMMARY_MARKER));
+        assert.equal(injected[2].role, 'user');
+        // 幂等防重复注入
+        const injectedTwice = injectRolloverSummaryIntoMessages(injected, '前情汇总：初遇星澜');
+        assert.equal(injectedTwice.length, 4);
+    });
+
+    await checkAsync('端到端验证：开关控制尾注去重 + 前情总结注入前置并随更新自动换新 ACP 会话', async () => {
+        await fs.writeFile(promptLogFile, '', 'utf8');
+        let dedupFlag = false;
+        let currentSummary = '';
+        const events = [];
+        const e2eFetch = createStAcpFetchInterceptor({
+            originalFetch: baseFetch,
+            getSettings: () => ({ allowQuietTasks: false, defaultReasoningEffort: 'high', deduplicateTrailingNotes: dedupFlag }),
+            getConversationKey: () => 'char::101::rollover-e2e',
+            getRolloverSummary: () => currentSummary,
+            onSessionEvent: (ev) => events.push(ev)
+        });
+
+        const staticPost = 'E2E长篇后置规则_勿重复';
+
+        // Turn 1: 开启 dedup，无前情总结
+        dedupFlag = true;
+        await (await e2eFetch('/api/backends/chat-completions/generate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                chat_completion_source: 'custom',
+                custom_url: ACP_SENTINEL_URL,
+                model: 'gemini-4-neon-high',
+                stream: false,
+                messages: [
+                    { role: 'system', content: '前置设定' },
+                    { role: 'user', content: '第一轮问候' },
+                    { role: 'system', content: staticPost },
+                    { role: 'system', content: 'D100=15' }
+                ]
+            })
+        })).json();
+
+        // Turn 2: 复用会话，静态后置规则跳过
+        await (await e2eFetch('/api/backends/chat-completions/generate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                chat_completion_source: 'custom',
+                custom_url: ACP_SENTINEL_URL,
+                model: 'gemini-4-neon-high',
+                stream: false,
+                messages: [
+                    { role: 'system', content: '前置设定' },
+                    { role: 'user', content: '第一轮问候' },
+                    { role: 'assistant', content: '你好，旅人！欢迎来到酒馆。' },
+                    { role: 'user', content: '第二轮行动' },
+                    { role: 'system', content: staticPost },
+                    { role: 'system', content: 'D100=66' }
+                ]
+            })
+        })).json();
+
+        // Turn 3: 关掉 dedup 开关后立刻恢复全量发送 staticPost
+        dedupFlag = false;
+        await (await e2eFetch('/api/backends/chat-completions/generate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                chat_completion_source: 'custom',
+                custom_url: ACP_SENTINEL_URL,
+                model: 'gemini-4-neon-high',
+                stream: false,
+                messages: [
+                    { role: 'system', content: '前置设定' },
+                    { role: 'user', content: '第一轮问候' },
+                    { role: 'assistant', content: '你好，旅人！欢迎来到酒馆。' },
+                    { role: 'user', content: '第二轮行动' },
+                    { role: 'assistant', content: '你好，旅人！欢迎来到酒馆。' },
+                    { role: 'user', content: '第三轮继续' },
+                    { role: 'system', content: staticPost },
+                    { role: 'system', content: 'D100=77' }
+                ]
+            })
+        })).json();
+
+        // 模拟选项 B 归档总结后：写入前情总结 + 隐藏前面旧楼只留最近 2 楼，应自动重建干净新会话并注入前置总结
+        currentSummary = '归档前情：旅人与老板娘初识并约定前往北境。';
+        dedupFlag = true;
+        await (await e2eFetch('/api/backends/chat-completions/generate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                chat_completion_source: 'custom',
+                custom_url: ACP_SENTINEL_URL,
+                model: 'gemini-4-neon-high',
+                stream: false,
+                messages: [
+                    { role: 'system', content: '前置设定' },
+                    { role: 'user', content: '第二轮行动' },
+                    { role: 'assistant', content: '你好，旅人！欢迎来到酒馆。' },
+                    { role: 'user', content: '第四轮新章出发' },
+                    { role: 'system', content: staticPost },
+                    { role: 'system', content: 'D100=91' }
+                ]
+            })
+        })).json();
+
+        assert.equal(events[0].reused, false);
+        assert.equal(events[1].reused, true);
+        assert.equal(events[2].reused, true);
+        assert.equal(events[3].reused, false, '更新前情总结与归档后应新建干净的 ACP 会话');
+        assert.notEqual(events[3].sessionId, events[0].sessionId);
+
+        const logs = (await fs.readFile(promptLogFile, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+        assert.equal(logs.length, 4);
+        assert.ok(logs[0].promptText.includes(staticPost));
+        assert.ok(!logs[1].promptText.includes(staticPost), '开启去重时第 2 轮应跳过静态后置规则');
+        assert.ok(logs[1].promptText.includes('D100=66'));
+        assert.ok(logs[2].promptText.includes(staticPost), '关闭去重后第 3 轮应立即恢复发送静态后置规则');
+        assert.ok(logs[3].promptText.includes('归档前情：旅人与老板娘初识并约定前往北境。'), '新会话应携带前情总结');
+        assert.ok(logs[3].promptText.includes(staticPost), '新建会话首轮应重新注入完整后置规则防失忆');
     });
 } finally {
     await plugin.exit();

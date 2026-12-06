@@ -289,6 +289,7 @@ export async function init(router, options = {}) {
                     reasoningEffort: body.reasoningEffort,
                     assistantName: body.assistantName,
                     resetSession: Boolean(body.resetSession),
+                    deduplicateTrailingNotes: Boolean(body.deduplicateTrailingNotes),
                     timeoutMs: body.timeoutMs,
                     signal: controller.signal,
                     onEvent: (event) => {
@@ -340,6 +341,7 @@ export async function init(router, options = {}) {
                 reasoningEffort: body.reasoningEffort,
                 assistantName: body.assistantName,
                 resetSession: Boolean(body.resetSession),
+                deduplicateTrailingNotes: Boolean(body.deduplicateTrailingNotes),
                 timeoutMs: body.timeoutMs,
                 signal: controller.signal
             });

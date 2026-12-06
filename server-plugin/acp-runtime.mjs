@@ -1058,6 +1058,7 @@ export class AcpRuntimeBridge {
         reasoningEffort = '',
         assistantName = '',
         resetSession = false,
+        deduplicateTrailingNotes = false,
         timeoutMs = DEFAULT_CHAT_IDLE_TIMEOUT_MS,
         signal = null,
         onEvent = null
@@ -1094,7 +1095,8 @@ export class AcpRuntimeBridge {
             const plan = planAcpTurn({
                 messages,
                 previousSession: existing,
-                resetSession: Boolean(resetSession)
+                resetSession: Boolean(resetSession),
+                deduplicateTrailingNotes: Boolean(deduplicateTrailingNotes)
             });
 
             const executeWithPlan = async (currentPlan) => {
@@ -1117,7 +1119,12 @@ export class AcpRuntimeBridge {
                         if (isSessionNotFoundError(error)) {
                             this.sessions.delete(key);
                             sessionReused = false;
-                            currentPlan = planAcpTurn({ messages, previousSession: null, resetSession: true });
+                            currentPlan = planAcpTurn({
+                                messages,
+                                previousSession: null,
+                                resetSession: true,
+                                deduplicateTrailingNotes: Boolean(deduplicateTrailingNotes)
+                            });
                         } else {
                             throw error;
                         }
@@ -1148,6 +1155,9 @@ export class AcpRuntimeBridge {
                     thoughtLevel: activeThoughtLevel,
                     confirmedPrefixCount: existing?.confirmedPrefixCount || 0,
                     confirmedPrefixHash: existing?.confirmedPrefixHash || '',
+                    sentSystemNoteHashes: existing?.sentSystemNoteHashes instanceof Set
+                        ? new Set(existing.sentSystemNoteHashes)
+                        : new Set(existing?.sentSystemNoteHashes || []),
                     updatedAt: Date.now(),
                     busy: true
                 };
@@ -1321,6 +1331,9 @@ export class AcpRuntimeBridge {
                         });
                         sessionEntry.confirmedPrefixCount = nextPrefix.confirmedPrefixCount;
                         sessionEntry.confirmedPrefixHash = nextPrefix.confirmedPrefixHash;
+                        sessionEntry.sentSystemNoteHashes = currentPlan.sentSystemNoteHashes instanceof Set
+                            ? currentPlan.sentSystemNoteHashes
+                            : new Set(currentPlan.sentSystemNoteHashes || []);
                         sessionEntry.updatedAt = Date.now();
                         sessionEntry.busy = false;
                     }
@@ -1362,7 +1375,12 @@ export class AcpRuntimeBridge {
             } catch (error) {
                 if (plan.mode === 'reuse' && isSessionNotFoundError(error) && !signal?.aborted) {
                     this.sessions.delete(key);
-                    const freshPlan = planAcpTurn({ messages, previousSession: null, resetSession: true });
+                    const freshPlan = planAcpTurn({
+                        messages,
+                        previousSession: null,
+                        resetSession: true,
+                        deduplicateTrailingNotes: Boolean(deduplicateTrailingNotes)
+                    });
                     return await executeWithPlan(freshPlan);
                 }
                 throw error;

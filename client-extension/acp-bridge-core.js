@@ -68,6 +68,133 @@ export const isTestMessageRequest = (body) => {
     return content.length > 0 && content.length <= 32;
 };
 
+export const ROLLOVER_SUMMARY_MARKER = '[ST-ACP 前情提要与已归档剧情摘要]';
+
+export const DEFAULT_ROLLOVER_SUMMARY_PROMPT = [
+    '你是一个严谨的剧情档案整理员。请将「已有前情总结」（如有）与「新增对话正文」合并整理为一份高密度、忠于原文的前情摘要，用于无缝开启下一阶段对话。',
+    '要求：',
+    '1. 严格保留已发生的关键事件顺序、人物关系/立场/情绪变化、核心承诺/冲突、关键物品/数值/地点与时间线，以及尚未回收的伏笔。',
+    '2. 不得编造原文未出现的情节，不得输出思考过程（<thinking>）或正文续写。',
+    '3. 请直接按以下结构输出简洁清晰的摘要正文：',
+    '【主线进展】',
+    '【人物关系与状态】',
+    '【关键设定与物品变化】',
+    '【未完伏笔与悬念】',
+    '【当前场景与衔接要点】'
+].join('\n');
+
+export const stripRolloverThinkingArtifacts = (rawText = '') => {
+    let text = String(rawText ?? '')
+        .replace(/<(?:cot|thinking|think|thought)>[\s\S]*?<\/(?:cot|thinking|think|thought)>/gi, '')
+        .trim();
+    const contentMatch = /^[\s\S]*?<content>([\s\S]*?)<\/content>[\s\S]*$/i.exec(text);
+    if (contentMatch && contentMatch[1].trim()) {
+        text = contentMatch[1].trim();
+    }
+    return text.trim();
+};
+
+export const collectRolloverPlan = (chat = [], {
+    keepFloors = 4,
+    triggerInterval = 30,
+    excludeLastUserMessage = true,
+    includeManual = false
+} = {}) => {
+    const list = Array.isArray(chat) ? chat : [];
+    const visibleIndices = [];
+    for (let i = 0; i < list.length; i += 1) {
+        const msg = list[i];
+        if (!msg || msg.is_system) continue;
+        visibleIndices.push(i);
+    }
+
+    const candidatePool = visibleIndices.slice();
+    if (excludeLastUserMessage && candidatePool.length > 0) {
+        const lastIdx = candidatePool[candidatePool.length - 1];
+        if (list[lastIdx]?.is_user) {
+            candidatePool.pop();
+        }
+    }
+
+    const priorVisibleCount = candidatePool.length;
+    const safeKeep = Math.max(0, Math.min(20, Math.floor(Number(keepFloors) || 0)));
+    const safeTrigger = Math.max(0, Math.floor(Number(triggerInterval) || 0));
+    const keepCount = Math.min(safeKeep, priorVisibleCount);
+    const summarizeIndices = keepCount > 0 ? candidatePool.slice(0, -keepCount) : candidatePool.slice();
+    const retainedIndices = keepCount > 0 ? candidatePool.slice(-keepCount) : [];
+
+    const hasUserTurn = summarizeIndices.some(idx => Boolean(list[idx]?.is_user));
+    const thresholdReached = includeManual
+        ? summarizeIndices.length > 0
+        : (safeTrigger > 0 && priorVisibleCount >= safeTrigger && summarizeIndices.length > 0 && hasUserTurn);
+
+    return {
+        shouldRollover: Boolean(thresholdReached),
+        priorVisibleCount,
+        visibleCount: visibleIndices.length,
+        summarizeIndices,
+        retainedIndices
+    };
+};
+
+export const buildRolloverSummaryMessages = ({
+    existingSummary = '',
+    messagesToSummarize = [],
+    charName = '角色',
+    userName = '用户',
+    promptTemplate = ''
+} = {}) => {
+    const cleanExisting = String(existingSummary || '').trim();
+    const cleanPrompt = String(promptTemplate || '').trim() || DEFAULT_ROLLOVER_SUMMARY_PROMPT;
+    const lines = [];
+
+    for (const msg of (Array.isArray(messagesToSummarize) ? messagesToSummarize : [])) {
+        if (!msg) continue;
+        const speaker = msg.name
+            ? String(msg.name).trim()
+            : (msg.is_user ? String(userName || '用户').trim() : String(charName || '角色').trim());
+        const cleaned = stripRolloverThinkingArtifacts(msg.mes || msg.content || '');
+        if (!cleaned) continue;
+        lines.push(`[${speaker}]\n${cleaned}`);
+    }
+
+    const sections = [];
+    if (cleanExisting) {
+        sections.push(`[已有前情总结]\n${cleanExisting}`);
+    }
+    sections.push(`[新增待归档对话正文]\n${lines.join('\n\n') || '（无正文）'}`);
+
+    return [
+        { role: 'system', content: cleanPrompt },
+        { role: 'user', content: sections.join('\n\n---\n\n') }
+    ];
+};
+
+export const injectRolloverSummaryIntoMessages = (messages = [], summary = '') => {
+    const list = Array.isArray(messages) ? messages : [];
+    const cleanSummary = String(summary || '').trim();
+    if (!cleanSummary) return list;
+
+    const alreadyHas = list.some(m => typeof m?.content === 'string' && m.content.includes(ROLLOVER_SUMMARY_MARKER));
+    if (alreadyHas) return list;
+
+    const noteContent = `${ROLLOVER_SUMMARY_MARKER}\n${cleanSummary}\n\n（以上为本对话早期已归档剧情的连贯总结；紧随其后的对话记录为最近衔接原文，请在此基础上无缝续写。）`;
+    const firstDialogueIdx = list.findIndex((msg) => {
+        const role = String(msg?.role || 'user').toLowerCase().trim();
+        return role !== 'system' && role !== 'developer';
+    });
+
+    const injected = { role: 'system', content: noteContent };
+    if (firstDialogueIdx === -1) {
+        return [...list, injected];
+    }
+    return [
+        ...list.slice(0, firstDialogueIdx),
+        injected,
+        ...list.slice(firstDialogueIdx)
+    ];
+};
+
 const generateTurnId = () => {
     if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
         return crypto.randomUUID();
@@ -275,8 +402,9 @@ export const createStAcpFetchInterceptor = ({
     originalFetch,
     pluginBase = ACP_PLUGIN_BASE,
     getHeaders = () => ({ 'Content-Type': 'application/json' }),
-    getSettings = () => ({ allowQuietTasks: false, defaultReasoningEffort: '' }),
+    getSettings = () => ({ allowQuietTasks: false, defaultReasoningEffort: '', deduplicateTrailingNotes: false }),
     getConversationKey = () => 'default',
+    getRolloverSummary = () => '',
     onSessionEvent = null,
     onStatusError = null
 }) => {
@@ -372,6 +500,10 @@ export const createStAcpFetchInterceptor = ({
             ? `aux::${isTest ? 'test' : 'quiet'}::${turnId}`
             : String(getConversationKey() || 'default');
         const reasoningEffort = String(payload.reasoning_effort || settings.defaultReasoningEffort || '').trim();
+        const rawMessages = Array.isArray(payload.messages) ? payload.messages : [];
+        const finalMessages = (!isQuiet && !isTest)
+            ? injectRolloverSummaryIntoMessages(rawMessages, getRolloverSummary?.() || '')
+            : rawMessages;
 
         const onAbort = () => sendCancel(turnId, reqHeaders);
         if (init?.signal?.aborted) {
@@ -392,10 +524,11 @@ export const createStAcpFetchInterceptor = ({
                     turnId,
                     conversationKey,
                     model: String(payload.model || ''),
-                    messages: Array.isArray(payload.messages) ? payload.messages : [],
+                    messages: finalMessages,
                     reasoningEffort,
                     assistantName: String(payload.char_name || ''),
                     resetSession: Boolean(isQuiet || isTest),
+                    deduplicateTrailingNotes: Boolean(settings.deduplicateTrailingNotes),
                     stream
                 }),
                 signal: init?.signal

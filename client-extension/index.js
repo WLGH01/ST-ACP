@@ -10,21 +10,31 @@
 import {
     ACP_PLUGIN_BASE,
     ACP_SENTINEL_URL,
+    DEFAULT_ROLLOVER_SUMMARY_PROMPT,
+    buildRolloverSummaryMessages,
+    collectRolloverPlan,
     createStAcpFetchInterceptor,
     getAuthMethodLabel,
     isAcpSentinelUrl,
+    stripRolloverThinkingArtifacts,
     translateAcpError
 } from './acp-bridge-core.js';
 
 const MODULE_KEY = 'antigravity_acp';
 const DEFAULT_SETTINGS = Object.freeze({
     allowQuietTasks: false,
-    defaultReasoningEffort: ''
+    defaultReasoningEffort: '',
+    deduplicateTrailingNotes: false,
+    autoRolloverEnabled: false,
+    rolloverFloorInterval: 30,
+    rolloverKeepFloors: 4,
+    rolloverSummaryPrompt: ''
 });
 
 const state = {
     loading: false,
     authBusy: false,
+    rolloverBusy: false,
     status: 'unknown',
     installed: false,
     authenticated: false,
@@ -63,7 +73,61 @@ const getExtSettings = () => {
     const target = ctx.extensionSettings[MODULE_KEY];
     if (typeof target.allowQuietTasks !== 'boolean') target.allowQuietTasks = false;
     if (typeof target.defaultReasoningEffort !== 'string') target.defaultReasoningEffort = '';
+    if (typeof target.deduplicateTrailingNotes !== 'boolean') target.deduplicateTrailingNotes = false;
+    if (typeof target.autoRolloverEnabled !== 'boolean') target.autoRolloverEnabled = false;
+    if (!Number.isFinite(Number(target.rolloverFloorInterval)) || Number(target.rolloverFloorInterval) < 4) {
+        target.rolloverFloorInterval = DEFAULT_SETTINGS.rolloverFloorInterval;
+    } else {
+        target.rolloverFloorInterval = Math.max(4, Math.min(500, Math.round(Number(target.rolloverFloorInterval))));
+    }
+    if (!Number.isFinite(Number(target.rolloverKeepFloors)) || Number(target.rolloverKeepFloors) < 0) {
+        target.rolloverKeepFloors = DEFAULT_SETTINGS.rolloverKeepFloors;
+    } else {
+        target.rolloverKeepFloors = Math.max(0, Math.min(20, Math.round(Number(target.rolloverKeepFloors))));
+    }
+    if (typeof target.rolloverSummaryPrompt !== 'string') target.rolloverSummaryPrompt = '';
     return target;
+};
+
+const getChatRolloverState = () => {
+    const ctx = getContextSafe();
+    const raw = ctx?.chatMetadata?.stAcpRollover;
+    if (!raw || typeof raw !== 'object') {
+        return { summary: '', summarizedFloors: 0, updatedAt: 0 };
+    }
+    return {
+        summary: String(raw.summary || '').trim(),
+        summarizedFloors: Number(raw.summarizedFloors) || 0,
+        updatedAt: Number(raw.updatedAt) || 0
+    };
+};
+
+const getActiveRolloverSummary = () => getChatRolloverState().summary;
+
+const saveChatRolloverState = async (patch) => {
+    const ctx = getContextSafe();
+    if (!ctx) return;
+    if (!ctx.chatMetadata || typeof ctx.chatMetadata !== 'object') {
+        ctx.chatMetadata = {};
+    }
+    const prev = getChatRolloverState();
+    ctx.chatMetadata.stAcpRollover = {
+        ...prev,
+        ...(patch || {}),
+        updatedAt: Date.now()
+    };
+    await ctx.saveMetadata?.();
+    await ctx.saveChat?.();
+};
+
+const getActiveAcpModel = () => {
+    const ctx = getContextSafe();
+    try {
+        const fromCtx = ctx?.getChatCompletionModel?.();
+        if (fromCtx) return String(fromCtx).trim();
+    } catch { }
+    const select = document.getElementById('model_custom_select');
+    return String(select?.value || '').trim();
 };
 
 const saveExtSettings = () => {
@@ -107,6 +171,7 @@ if (!window.__ST_ACP_FETCH_PATCHED__) {
         getHeaders: getStHeaders,
         getSettings: getExtSettings,
         getConversationKey: getCurrentConversationKey,
+        getRolloverSummary: getActiveRolloverSummary,
         onSessionEvent: (info) => {
             state.lastSessionId = String(info?.sessionId || '');
             state.lastSessionReused = Boolean(info?.reused);
@@ -345,6 +410,263 @@ const resetCurrentSession = async () => {
     }
 };
 
+const generateRolloverSummaryText = async (plan, ctx) => {
+    const settings = getExtSettings();
+    const existingSummary = getActiveRolloverSummary();
+    const messagesToSummarize = plan.summarizeIndices.map(idx => ctx.chat[idx]).filter(Boolean);
+    const messages = buildRolloverSummaryMessages({
+        existingSummary,
+        messagesToSummarize,
+        charName: String(ctx?.name2 || '角色').trim(),
+        userName: String(ctx?.name1 || '用户').trim(),
+        promptTemplate: settings.rolloverSummaryPrompt
+    });
+
+    const turnId = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+        ? crypto.randomUUID()
+        : `rollover_${Date.now()}`;
+    const res = await originalFetch(`${ACP_PLUGIN_BASE}/chat`, {
+        method: 'POST',
+        headers: { ...getStHeaders(), 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({
+            turnId,
+            conversationKey: `aux::rollover::${turnId}`,
+            model: getActiveAcpModel(),
+            messages,
+            resetSession: true,
+            stream: false
+        })
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+    if (!res.ok || data?.ok === false) {
+        throw new Error(translateAcpError(data?.error || text, res.status, data?.code, data?.acpStatus));
+    }
+    const cleaned = stripRolloverThinkingArtifacts(data?.content || '');
+    if (!cleaned) {
+        throw new Error('ACP 未返回有效的剧情总结内容');
+    }
+    return cleaned;
+};
+
+const applyRolloverAndResetSession = async ({ summarizeIndices = [], newSummary = '', ctx }) => {
+    const cleanSummary = String(newSummary || '').trim();
+    const prev = getChatRolloverState();
+    let hiddenNow = 0;
+
+    if (Array.isArray(ctx?.chat)) {
+        for (const idx of summarizeIndices) {
+            const msg = ctx.chat[idx];
+            if (!msg || msg.is_system) continue;
+            msg.is_system = true;
+            hiddenNow += 1;
+            document.querySelectorAll(`.mes[mesid="${idx}"]`).forEach((el) => {
+                el.setAttribute('is_system', 'true');
+            });
+        }
+    }
+
+    await saveChatRolloverState({
+        summary: cleanSummary,
+        summarizedFloors: prev.summarizedFloors + hiddenNow
+    });
+
+    await apiRequest('/sessions/reset', {
+        method: 'POST',
+        body: { conversationKey: getCurrentConversationKey() }
+    }).catch(() => {});
+
+    state.lastSessionId = '';
+    state.lastSessionReused = false;
+    return { hiddenNow };
+};
+
+const closeRolloverModal = () => {
+    document.getElementById('st_acp_rollover_modal')?.remove();
+};
+
+const openRolloverModal = ({
+    title = '前情总结与新会话确认',
+    hint = '',
+    initialSummary = '',
+    confirmLabel = '确认保存并重置 ACP 会话',
+    allowClear = false,
+    onConfirm,
+    onClear = null
+}) => {
+    closeRolloverModal();
+    const overlay = document.createElement('div');
+    overlay.id = 'st_acp_rollover_modal';
+    overlay.className = 'st-acp-modal-backdrop';
+    overlay.innerHTML = `
+        <div class="st-acp-modal-card">
+            <div class="st-acp-modal-header">
+                <b>${escapeHtml(title)}</b>
+                <div class="menu_button" data-rollover-close>关闭</div>
+            </div>
+            ${hint ? `<div class="st-acp-meta" style="margin:0;">${escapeHtml(hint)}</div>` : ''}
+            <textarea class="text_pole st-acp-modal-textarea" placeholder="在此编辑同步给下一阶段 ACP 会话的前情提要...">${escapeHtml(initialSummary)}</textarea>
+            <div class="st-acp-actions" style="justify-content:flex-end; margin:0;">
+                ${allowClear ? `<div class="menu_button" data-rollover-clear>清空前情总结</div>` : ''}
+                <div class="menu_button" data-rollover-close>取消</div>
+                <div class="menu_button" data-rollover-confirm><i class="fa-solid fa-check"></i> ${escapeHtml(confirmLabel)}</div>
+            </div>
+        </div>
+    `;
+    document.body.appendChild(overlay);
+
+    const textarea = overlay.querySelector('textarea');
+    overlay.querySelectorAll('[data-rollover-close]').forEach((btn) => {
+        btn.addEventListener('click', () => closeRolloverModal());
+    });
+    overlay.addEventListener('click', (ev) => {
+        if (ev.target === overlay) closeRolloverModal();
+    });
+    const confirmBtn = overlay.querySelector('[data-rollover-confirm]');
+    confirmBtn?.addEventListener('click', async () => {
+        const value = String(textarea?.value || '').trim();
+        if (!value) {
+            notify('warning', '前情总结不能为空；如需清除请使用「清空前情总结」');
+            return;
+        }
+        confirmBtn.style.pointerEvents = 'none';
+        try {
+            await onConfirm?.(value);
+            closeRolloverModal();
+            renderAllPanels();
+        } catch (err) {
+            notify('error', err?.message || '保存前情总结失败');
+        } finally {
+            confirmBtn.style.pointerEvents = '';
+        }
+    });
+    const clearBtn = overlay.querySelector('[data-rollover-clear]');
+    clearBtn?.addEventListener('click', async () => {
+        try {
+            await onClear?.();
+            closeRolloverModal();
+            renderAllPanels();
+        } catch (err) {
+            notify('error', err?.message || '清空前情总结失败');
+        }
+    });
+};
+
+const runManualRollover = async () => {
+    if (state.rolloverBusy) return;
+    if (!isCurrentlyUsingAcp()) {
+        notify('warning', '请先切换到 Google Antigravity ACP（Custom）连接后再执行手动总结');
+        return;
+    }
+    const ctx = getContextSafe();
+    if (!ctx?.chat?.length) {
+        notify('warning', '当前没有可总结的对话内容');
+        return;
+    }
+    const settings = getExtSettings();
+    const plan = collectRolloverPlan(ctx.chat, {
+        keepFloors: settings.rolloverKeepFloors,
+        triggerInterval: 0,
+        excludeLastUserMessage: false,
+        includeManual: true
+    });
+    if (!plan.shouldRollover) {
+        notify('warning', `当前仅 ${plan.visibleCount} 条可见楼层，尚无早于「保留最近 ${settings.rolloverKeepFloors} 楼」的内容可归档；可先调小保留楼数后再试。`);
+        return;
+    }
+
+    state.rolloverBusy = true;
+    renderAllPanels();
+    notify('info', `正在通过 ACP 总结前 ${plan.summarizeIndices.length} 楼剧情（完成后供你确认编辑）...`);
+    try {
+        const draftSummary = await generateRolloverSummaryText(plan, ctx);
+        openRolloverModal({
+            title: '📝 手动总结并开启新 ACP 会话',
+            hint: `确认后将把前 ${plan.summarizeIndices.length} 条对话标记为对 AI 隐藏（你仍可在当前聊天窗口上滑查看），保留最近 ${plan.retainedIndices.length} 条原文衔接，并清空重置 ACP 会话。`,
+            initialSummary: draftSummary,
+            confirmLabel: '确认写入并开启新会话',
+            onConfirm: async (finalSummary) => {
+                const { hiddenNow } = await applyRolloverAndResetSession({
+                    summarizeIndices: plan.summarizeIndices,
+                    newSummary: finalSummary,
+                    ctx
+                });
+                notify('success', `已归档隐藏 ${hiddenNow} 条旧对话并重置 ACP 会话，下一轮将自动携带前情总结开新上下文！`);
+            }
+        });
+    } catch (error) {
+        notify('error', error?.message || '生成前情总结失败');
+    } finally {
+        state.rolloverBusy = false;
+        renderAllPanels();
+    }
+};
+
+const openSummaryEditorModal = () => {
+    const ctx = getContextSafe();
+    if (!ctx) return;
+    const rollover = getChatRolloverState();
+    openRolloverModal({
+        title: '📄 查看 / 编辑当前对话前情总结',
+        hint: `当前已累计归档 ${rollover.summarizedFloors} 楼。保存后会自动重置 ACP 会话，使下一次回复立即采用更新后的前情提要。`,
+        initialSummary: rollover.summary,
+        confirmLabel: '保存并重置 ACP 会话',
+        allowClear: Boolean(rollover.summary),
+        onConfirm: async (finalSummary) => {
+            await applyRolloverAndResetSession({
+                summarizeIndices: [],
+                newSummary: finalSummary,
+                ctx
+            });
+            notify('success', '已更新前情总结并重置 ACP 会话');
+        },
+        onClear: async () => {
+            await applyRolloverAndResetSession({
+                summarizeIndices: [],
+                newSummary: '',
+                ctx
+            });
+            notify('info', '已清空当前对话的前情总结并重置 ACP 会话');
+        }
+    });
+};
+
+const maybeAutoRolloverBeforeGeneration = async (type, dryRun) => {
+    if (dryRun || type !== 'normal' || state.rolloverBusy) return;
+    if (!isCurrentlyUsingAcp()) return;
+    const settings = getExtSettings();
+    if (!settings.autoRolloverEnabled) return;
+    const ctx = getContextSafe();
+    if (!ctx?.chat?.length) return;
+
+    const plan = collectRolloverPlan(ctx.chat, {
+        keepFloors: settings.rolloverKeepFloors,
+        triggerInterval: settings.rolloverFloorInterval,
+        excludeLastUserMessage: true,
+        includeManual: false
+    });
+    if (!plan.shouldRollover) return;
+
+    state.rolloverBusy = true;
+    renderAllPanels();
+    notify('info', `当前未归档楼层已达 ${plan.priorVisibleCount} 楼，正在静默总结前 ${plan.summarizeIndices.length} 楼并无缝开启新会话...`);
+    try {
+        const newSummary = await generateRolloverSummaryText(plan, ctx);
+        const { hiddenNow } = await applyRolloverAndResetSession({
+            summarizeIndices: plan.summarizeIndices,
+            newSummary,
+            ctx
+        });
+        notify('success', `已自动总结归档 ${hiddenNow} 楼（保留最近 ${plan.retainedIndices.length} 楼原文衔接），无缝切换至新 ACP 会话！`);
+    } catch (error) {
+        notify('warning', `自动总结开新会话未完成，本次保持原上下文继续生成：${error?.message || '未知错误'}`);
+    } finally {
+        state.rolloverBusy = false;
+        renderAllPanels();
+    }
+};
+
 const isCurrentlyUsingAcp = () => {
     const urlInput = document.getElementById('custom_api_url_text');
     return Boolean(urlInput && isAcpSentinelUrl(urlInput.value));
@@ -415,6 +737,13 @@ const renderControlCardHtml = (scope) => {
         ? ` · 当前对话会话：<code>${escapeHtml(state.lastSessionId.slice(0, 12))}</code>（${state.lastSessionReused ? '已复用缓存' : '新会话'}）`
         : '';
 
+    const ctx = getContextSafe();
+    const visibleFloors = Array.isArray(ctx?.chat) ? ctx.chat.filter(m => m && !m.is_system).length : 0;
+    const rollover = getChatRolloverState();
+    const rolloverSummaryStatus = rollover.summary
+        ? `已有前情总结（${rollover.summary.length} 字 · 已累计归档 ${rollover.summarizedFloors} 楼）`
+        : `暂无前情总结（当前可见未归档：${visibleFloors} 楼）`;
+
     return `
         <div class="st-acp-card" data-acp-scope="${escapeHtml(scope)}">
             <div class="st-acp-header">
@@ -446,6 +775,36 @@ const renderControlCardHtml = (scope) => {
                 <input type="checkbox" data-acp-check="block-quiet" ${settings.allowQuietTasks ? '' : 'checked'}>
                 <span><b>仅主对话走 ACP（拦截后台 quiet 请求，推荐保持开启）</b><br><small style="opacity:0.75;">开启后将拦截 AutoSummarizer 等后台自动任务走 ACP，降低消费级 OAuth 风控风险（酒馆「Test Message」不受影响）。</small></span>
             </label>
+            <label class="st-acp-toggle-row">
+                <input type="checkbox" data-acp-check="dedup-trailing" ${settings.deduplicateTrailingNotes ? 'checked' : ''}>
+                <span><b>启用增量尾注去重（b93f241 缓存优化）</b><br><small style="opacity:0.75;">默认关闭。开启后复用会话时自动跳过同会话已发送过的静态后置规则与深度注入，仅下发动态变更内容（长对话建议配合下方「分代总结开新会话」防失忆）。</small></span>
+            </label>
+            <div class="st-acp-rollover-box">
+                <div class="st-acp-rollover-head">
+                    <b>长会话分代总结与无缝新会话（保留同窗聊天记录）</b>
+                    <span class="st-acp-rollover-stat">${escapeHtml(rolloverSummaryStatus)}</span>
+                </div>
+                <div class="st-acp-actions">
+                    <div class="menu_button ${state.rolloverBusy ? 'disabled' : ''}" data-acp-action="manual-rollover">
+                        <i class="fa-solid fa-file-pen"></i> ${state.rolloverBusy ? '正在总结中...' : '手动总结并开新会话'}
+                    </div>
+                    <div class="menu_button" data-acp-action="edit-summary">
+                        <i class="fa-solid fa-scroll"></i> 查看/编辑前情总结
+                    </div>
+                </div>
+                <label class="st-acp-toggle-row" style="margin-top:4px;">
+                    <input type="checkbox" data-acp-check="auto-rollover" ${settings.autoRolloverEnabled ? 'checked' : ''}>
+                    <span><b>满设定楼层自动静默总结并无缝切换新 ACP 会话</b><br><small style="opacity:0.75;">留在当前同一个酒馆聊天框内（旧楼自动设为对 AI 隐藏但仍可上滑阅读），将前情总结同步到新 ACP 上下文开头，完全不断层。</small></span>
+                </label>
+                <div class="st-acp-rollover-inputs">
+                    <label>触发楼层阈值（可见楼数）<input type="number" min="4" max="500" step="1" class="text_pole" data-acp-input="rollover-interval" value="${escapeHtml(settings.rolloverFloorInterval)}"></label>
+                    <label>新会话保留最近原文（楼数）<input type="number" min="0" max="20" step="1" class="text_pole" data-acp-input="rollover-keep" value="${escapeHtml(settings.rolloverKeepFloors)}"></label>
+                </div>
+                <details class="st-acp-rollover-details">
+                    <summary>自定义总结提示词模板（留空使用内置结构化模板）</summary>
+                    <textarea class="text_pole st-acp-prompt-textarea" data-acp-input="rollover-prompt" placeholder="${escapeHtml(DEFAULT_ROLLOVER_SUMMARY_PROMPT)}">${escapeHtml(settings.rolloverSummaryPrompt)}</textarea>
+                </details>
+            </div>
         </div>
     `;
 };
@@ -475,6 +834,10 @@ const bindCardEvents = (container) => {
             } else if (action === 'submit-code') {
                 const input = container.querySelector('[data-acp-input="code"]');
                 await completeLogin(input?.value || '');
+            } else if (action === 'manual-rollover') {
+                await runManualRollover();
+            } else if (action === 'edit-summary') {
+                openSummaryEditorModal();
             }
         });
     });
@@ -493,6 +856,57 @@ const bindCardEvents = (container) => {
             s.allowQuietTasks = !blockQuiet.checked;
             saveExtSettings();
             renderAllPanels();
+        });
+    }
+
+    const dedupToggle = container.querySelector('[data-acp-check="dedup-trailing"]');
+    if (dedupToggle) {
+        dedupToggle.addEventListener('change', () => {
+            const s = getExtSettings();
+            s.deduplicateTrailingNotes = Boolean(dedupToggle.checked);
+            saveExtSettings();
+            renderAllPanels();
+        });
+    }
+
+    const autoRolloverToggle = container.querySelector('[data-acp-check="auto-rollover"]');
+    if (autoRolloverToggle) {
+        autoRolloverToggle.addEventListener('change', () => {
+            const s = getExtSettings();
+            s.autoRolloverEnabled = Boolean(autoRolloverToggle.checked);
+            saveExtSettings();
+            renderAllPanels();
+        });
+    }
+
+    const intervalInput = container.querySelector('[data-acp-input="rollover-interval"]');
+    if (intervalInput) {
+        intervalInput.addEventListener('change', () => {
+            const s = getExtSettings();
+            const val = Math.max(4, Math.min(500, Math.round(Number(intervalInput.value) || DEFAULT_SETTINGS.rolloverFloorInterval)));
+            s.rolloverFloorInterval = val;
+            saveExtSettings();
+            renderAllPanels();
+        });
+    }
+
+    const keepInput = container.querySelector('[data-acp-input="rollover-keep"]');
+    if (keepInput) {
+        keepInput.addEventListener('change', () => {
+            const s = getExtSettings();
+            const val = Math.max(0, Math.min(20, Math.round(Number(keepInput.value) || 0)));
+            s.rolloverKeepFloors = val;
+            saveExtSettings();
+            renderAllPanels();
+        });
+    }
+
+    const promptInput = container.querySelector('[data-acp-input="rollover-prompt"]');
+    if (promptInput) {
+        promptInput.addEventListener('change', () => {
+            const s = getExtSettings();
+            s.rolloverSummaryPrompt = String(promptInput.value || '').trim();
+            saveExtSettings();
         });
     }
 };
@@ -521,6 +935,12 @@ const renderAllPanels = () => {
             bindCardEvents(customHost);
         }
     }
+
+    // 3. 聊天栏魔棒菜单快捷入口（仅在启用 ACP 时显示）
+    const wandBtn = document.getElementById('st_acp_wand_rollover');
+    if (wandBtn) {
+        wandBtn.style.display = isCurrentlyUsingAcp() ? '' : 'none';
+    }
 };
 
 const mountUi = () => {
@@ -548,6 +968,21 @@ const mountUi = () => {
         const inlineBox = document.createElement('div');
         inlineBox.id = 'st_acp_custom_inline';
         customForm.appendChild(inlineBox);
+    }
+
+    // 3. 挂载到聊天输入框魔棒菜单 #extensionsMenu，方便不展开设置栏直接手动总结
+    const extMenu = document.getElementById('extensionsMenu');
+    if (extMenu && !document.getElementById('st_acp_wand_rollover')) {
+        const item = document.createElement('div');
+        item.id = 'st_acp_wand_rollover';
+        item.className = 'list-group-item flex-container flexGap5 interactable';
+        item.title = '总结较早剧情对 AI 隐藏，并同步前情提要开启新 ACP 会话';
+        item.innerHTML = '<i class="fa-solid fa-file-pen"></i><span>ACP 总结并开新会话</span>';
+        item.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            void runManualRollover();
+        });
+        extMenu.appendChild(item);
     }
 
     // 监听 Custom URL 变化以动态展开/收起内联 ACP 控制条
@@ -582,6 +1017,14 @@ const mountUi = () => {
                 state.lastSessionReused = false;
                 renderAllPanels();
             });
+        }
+        if (eventTypes.GENERATION_STARTED) {
+            eventSource.on(eventTypes.GENERATION_STARTED, (type, _opts, dryRun) => maybeAutoRolloverBeforeGeneration(type, dryRun));
+        }
+        if (eventTypes.MESSAGE_RECEIVED || eventTypes.MESSAGE_SENT) {
+            const refreshCount = () => renderAllPanels();
+            if (eventTypes.MESSAGE_RECEIVED) eventSource.on(eventTypes.MESSAGE_RECEIVED, refreshCount);
+            if (eventTypes.MESSAGE_SENT) eventSource.on(eventTypes.MESSAGE_SENT, refreshCount);
         }
     }
 

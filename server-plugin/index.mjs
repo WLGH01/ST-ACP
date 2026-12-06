@@ -42,6 +42,7 @@ const resolveAcpDataRoot = (overrideRoot = '') => {
 const writeSseEvent = (res, event, data) => {
     if (res.writableEnded || res.destroyed) return;
     res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    res.flush?.();
 };
 
 const createUserAcpPool = ({
@@ -258,17 +259,24 @@ export async function init(router, options = {}) {
 
         const startedAt = Date.now();
         if (stream) {
-            res.writeHead(200, {
-                'Content-Type': 'text/event-stream; charset=utf-8',
-                'Cache-Control': 'no-cache, no-store, must-revalidate',
-                Connection: 'keep-alive',
-                'X-Accel-Buffering': 'no'
-            });
+            // 关键：SillyTavern 全局启用了 Express compression()（Brotli/Gzip），
+            // Cache-Control 必须包含 no-transform 才能让 compression 跳过 SSE 响应，
+            // 否则所有流式分片会被 Brotli/Gzip 缓冲到 res.end() 才一次性吐出。
+            res.status(200);
+            res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, no-transform');
+            res.setHeader('Connection', 'keep-alive');
+            res.setHeader('X-Accel-Buffering', 'no');
+            res.socket?.setNoDelay?.(true);
             res.flushHeaders?.();
+            // 立即发送一条 SSE 注释帧，推动反代与浏览器立刻建立实时流读取。
+            res.write(': stream-open\n\n');
+            res.flush?.();
 
             const heartbeatTimer = setInterval(() => {
                 if (!res.writableEnded && !res.destroyed) {
                     res.write(': ping\n\n');
+                    res.flush?.();
                 }
             }, 15000);
 

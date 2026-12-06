@@ -432,6 +432,25 @@ try {
         assert.equal(json.data[0].id, 'gemini-4-neon-high');
     });
 
+    await checkAsync('流式 SSE 响应头包含 no-transform 与 X-Accel-Buffering: no（绕过 Express compression 缓冲）', async () => {
+        const rawRes = await fetch(`${baseUrl}/api/plugins/antigravity-acp/chat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                conversationKey: 'aux::header-check',
+                model: 'gemini-4-neon-high',
+                stream: true,
+                resetSession: true,
+                messages: [{ role: 'user', content: 'ping' }]
+            })
+        });
+        assert.equal(rawRes.status, 200);
+        const cc = String(rawRes.headers.get('cache-control') || '');
+        assert.ok(cc.includes('no-transform'), `Cache-Control 应含 no-transform，实际: ${cc}`);
+        assert.equal(rawRes.headers.get('x-accel-buffering'), 'no');
+        await rawRes.text();
+    });
+
     await checkAsync('流式 generate 透明还原 reasoning_content / content / usage / [DONE] 并复用会话', async () => {
         const turn1Msgs = [
             { role: 'system', content: '你是酒馆老板娘。' },

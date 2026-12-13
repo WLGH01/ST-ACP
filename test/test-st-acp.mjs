@@ -21,7 +21,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import plugin from '../server-plugin/index.mjs';
-import { computeNextConfirmedPrefix, planAcpTurn } from '../server-plugin/acp-message-adapter.mjs';
+import {
+    ACP_PROMPT_TOO_LARGE_ERROR_CODE,
+    computeNextConfirmedPrefix,
+    planAcpPromptChunks,
+    planAcpTurn
+} from '../server-plugin/acp-message-adapter.mjs';
 import { AcpRuntimeBridge } from '../server-plugin/acp-runtime.mjs';
 import {
     ACP_SENTINEL_URL,
@@ -116,8 +121,10 @@ const mockAcpScript = path.join(tmpDir, 'mock-acp.mjs');
 const mockLoginScript = path.join(tmpDir, 'mock-login.mjs');
 const usageCounterFile = path.join(tmpDir, 'usage-count.txt');
 const promptLogFile = path.join(tmpDir, 'prompt-log.jsonl');
+const rpcLogFile = path.join(tmpDir, 'rpc-log.jsonl');
 await fs.writeFile(usageCounterFile, '0', 'utf8');
 await fs.writeFile(promptLogFile, '', 'utf8');
+await fs.writeFile(rpcLogFile, '', 'utf8');
 
 await fs.writeFile(mockAcpScript, `
 import fs from 'node:fs';
@@ -126,8 +133,18 @@ import readline from 'node:readline';
 
 const home = process.env.HOME || process.env.USERPROFILE || '';
 const flagFile = path.join(home, '.gemini', 'mock-authed');
+const mockSessionsFile = path.join(home, '.gemini', 'mock-sessions.json');
 const usageCounterFile = ${JSON.stringify(usageCounterFile)};
 const promptLogFile = ${JSON.stringify(promptLogFile)};
+const rpcLogFile = ${JSON.stringify(rpcLogFile)};
+
+const readMockSessions = () => {
+    try { return JSON.parse(fs.readFileSync(mockSessionsFile, 'utf8')); } catch { return { seq: 1, map: {} }; }
+};
+const writeMockSessions = (data) => {
+    fs.mkdirSync(path.dirname(mockSessionsFile), { recursive: true });
+    fs.writeFileSync(mockSessionsFile, JSON.stringify(data), 'utf8');
+};
 
 if (process.argv.includes('usage') && process.argv.includes('--json')) {
     const count = Number(fs.readFileSync(usageCounterFile, 'utf8')) + 1;
@@ -151,7 +168,6 @@ if (process.argv.includes('usage') && process.argv.includes('--json')) {
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
 const sessions = new Map();
-let seq = 1;
 let activeTimer = null;
 
 rl.on('line', (line) => {
@@ -184,7 +200,10 @@ rl.on('line', (line) => {
         if (!fs.existsSync(flagFile)) {
             return send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Authentication required' } });
         }
-        const sid = 'sess-' + (seq++);
+        const persisted = readMockSessions();
+        const sid = 'sess-' + (persisted.seq++);
+        persisted.map[sid] = { modelId: 'gemini-4-neon-high', turns: 0 };
+        writeMockSessions(persisted);
         sessions.set(sid, { modelId: 'gemini-4-neon-high', turns: 0 });
         return send({
             jsonrpc: '2.0',
@@ -203,9 +222,35 @@ rl.on('line', (line) => {
             }
         });
     }
+    if (msg.method === 'session/resume') {
+        const sid = msg.params.sessionId;
+        fs.appendFileSync(rpcLogFile, JSON.stringify({ method: 'session/resume', sid }) + '\\n', 'utf8');
+        const persisted = readMockSessions();
+        if (!persisted.map[sid]) {
+            return send({ jsonrpc: '2.0', id: msg.id, error: { code: -32004, message: 'Session not found' } });
+        }
+        sessions.set(sid, { modelId: 'gemini-4-neon-high', turns: persisted.map[sid].turns || 0 });
+        return send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+                sessionId: sid,
+                models: {
+                    currentModelId: 'gemini-4-neon-high',
+                    availableModels: [
+                        { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+                        { modelId: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' }
+                    ]
+                },
+                configOptions: [{ id: 'thought_level', options: [{ value: 'low' }, { value: 'high' }] }]
+            }
+        });
+    }
     if (msg.method === 'session/set_model') {
-        const s = sessions.get(msg.params.sessionId);
+        const sid = msg.params.sessionId;
+        const s = sessions.get(sid);
         if (s) s.modelId = msg.params.modelId;
+        fs.appendFileSync(rpcLogFile, JSON.stringify({ method: 'session/set_model', sid, modelId: msg.params.modelId }) + '\\n', 'utf8');
         return send({ jsonrpc: '2.0', id: msg.id, result: {} });
     }
     if (msg.method === 'session/set_config_option') {
@@ -239,6 +284,12 @@ rl.on('line', (line) => {
             };
             return;
         }
+        if (promptText.startsWith('[上下文分片 ') && !promptText.includes('最后部分]')) {
+            send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { text: '前置分片思考_应隐藏' } } } });
+            send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { text: '已收到' } } } });
+            return send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+        }
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'usage_update', used: 42000, size: 1000000 } } });
         send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { text: '分析角色设定...' } } } });
         send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { text: '你好，旅人！' } } } });
         send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { text: '欢迎来到酒馆。' } } } });
@@ -883,10 +934,220 @@ try {
         assert.equal(usageEvents.length, 4, '应将每轮 usage 事件回传前端以计算实时缓存命中率');
         assert.equal(usageEvents[0].prompt_tokens_details.cached_tokens, 60);
     });
+
+    console.log('\n[5] 192KB 语义分片、段落去重、Hooks 硬拦截与跨重启 session/resume');
+    check('planAcpPromptChunks 四级无损切分 + Unicode 码点安全 + 超限 413 拦截', () => {
+        const small = planAcpPromptChunks('短文本测试', { maxChunkBytes: 1024, maxChunks: 4 });
+        assert.equal(small.status, 'single');
+        assert.equal(small.text, '短文本测试');
+
+        const sectionA = '[Story Guidelines]\n' + '中文设定段落一。'.repeat(45) + '\n\n';
+        const sectionB = '[Conversation History]\n' + '<lore>世界书段落内容。'.repeat(40) + '</lore>\n\n';
+        const sectionC = '[Current User Message]\n' + '这是连续无换行的超长中文句子！'.repeat(55);
+        const huge = sectionA + sectionB + sectionC;
+        const plan = planAcpPromptChunks(huge, { maxChunkBytes: 1200, maxChunks: 6 });
+        assert.equal(plan.status, 'chunked');
+        assert.ok(plan.chunkCount >= 2 && plan.chunkCount <= 6);
+        assert.equal(plan.chunks.map(c => c.rawBody).join(''), huge, '分片拼接必须逐字节无损还原');
+        for (const chunk of plan.chunks) {
+            assert.ok(Buffer.byteLength(chunk.framedText, 'utf8') <= 1200, `单片字节 ${chunk.framedBytes} 不得超限`);
+            assert.ok(!chunk.rawBody.includes('\uFFFD'), '不得切碎多字节中文字符');
+        }
+        assert.ok(plan.chunks[0].framedText.includes('仅回复「已收到」'));
+        assert.ok(plan.chunks[plan.chunks.length - 1].framedText.includes('最后部分'));
+
+        const rejected = planAcpPromptChunks('啊'.repeat(3000), { maxChunkBytes: 700, maxChunks: 3 });
+        assert.equal(rejected.status, 'rejected');
+        assert.equal(rejected.statusCode, 413);
+        assert.equal(rejected.code, ACP_PROMPT_TOO_LARGE_ERROR_CODE);
+    });
+
+    check('段落级尾注去重与 covered-tail-user 增量去重', () => {
+        const p1 = planAcpTurn({
+            messages: [
+                { role: 'system', content: '前置设定' },
+                { role: 'user', content: '第一轮' },
+                { role: 'system', content: '静态段落A\n\n静态段落B' }
+            ],
+            trailingDedupMode: 'full'
+        });
+        const n1 = computeNextConfirmedPrefix({ dialogueEntries: p1.dialogueEntries, assistantText: '答复1' });
+        const longUserText = '这是一条经过数据库扩展改写的长用户楼层消息，长度超过八十个字符以确保触发覆盖去重逻辑：' + 'X'.repeat(60);
+        const p2 = planAcpTurn({
+            messages: [
+                { role: 'system', content: '前置设定' },
+                { role: 'user', content: '第一轮' },
+                { role: 'assistant', content: '答复1' },
+                { role: 'user', content: longUserText },
+                { role: 'system', content: '静态段落A\n\n新增段落C' },
+                { role: 'system', content: `<latest_human_message>${longUserText}</latest_human_message>` }
+            ],
+            previousSession: {
+                sessionId: 'sess-para',
+                systemHash: p1.systemHash,
+                confirmedPrefixCount: n1.confirmedPrefixCount,
+                confirmedPrefixHash: n1.confirmedPrefixHash,
+                sentSystemNoteHashes: p1.sentSystemNoteHashes
+            },
+            trailingDedupMode: 'full'
+        });
+        assert.equal(p2.mode, 'reuse');
+        const txt = p2.promptBlocks[0].text;
+        assert.ok(!txt.includes('静态段落A'), '未变更的段落A应被跳过');
+        assert.ok(txt.includes('新增段落C'), '新增的段落C应保留');
+        assert.equal(txt.split(longUserText).length - 1, 1, '已被尾部 system 块完整包含的 user 消息只应保留一份');
+    });
+
+    await checkAsync('工作区 .agents/hooks.json + deny-tools.mjs PreToolUse 硬拦截可执行验证', async () => {
+        const wsDir = path.join(tmpDir, 'acp-data', 'users', 'default-user', 'acp-workspace');
+        const hooksRaw = JSON.parse(await fs.readFile(path.join(wsDir, '.agents', 'hooks.json'), 'utf8'));
+        assert.equal(hooksRaw['acp-narrative-guard'].enabled, true);
+        const denyScript = path.join(wsDir, '.agents', 'deny-tools.mjs');
+        const { execFile } = await import('node:child_process');
+        const stdout = await new Promise((resolve, reject) => {
+            const child = execFile(process.execPath, [denyScript], { timeout: 3000 }, (err, out) => {
+                if (err) reject(err);
+                else resolve(out);
+            });
+            child.stdin.end(JSON.stringify({ toolName: 'run_command', toolInput: { CommandLine: 'ls' } }));
+        });
+        const decision = JSON.parse(stdout.trim());
+        assert.equal(decision.decision, 'deny');
+        assert.ok(decision.reason.includes('纯文本叙事模式'));
+    });
+
+    await checkAsync('SSE context_usage 事件透明回传前端', async () => {
+        const ctxEvents = [];
+        const ctxFetch = createStAcpFetchInterceptor({
+            originalFetch: baseFetch,
+            getConversationKey: () => 'char::102::ctx-usage',
+            onContextUsage: (u) => ctxEvents.push(u)
+        });
+        const res = await ctxFetch('/api/backends/chat-completions/generate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                chat_completion_source: 'custom',
+                custom_url: ACP_SENTINEL_URL,
+                model: 'gemini-4-neon-high',
+                stream: true,
+                messages: [{ role: 'user', content: '测试上下文事件' }]
+            })
+        });
+        await res.text();
+        assert.equal(ctxEvents.length, 1);
+        assert.deepEqual(ctxEvents[0], { used: 42000, size: 1000000 });
+    });
+
+    await checkAsync('端到端超大上下文自动分片发送（屏蔽前置片输出，仅流式输出最终片）', async () => {
+        await fs.writeFile(promptLogFile, '', 'utf8');
+        const sessionEvs = [];
+        const chunkFetch = createStAcpFetchInterceptor({
+            originalFetch: baseFetch,
+            getConversationKey: () => 'char::103::chunk-e2e',
+            onSessionEvent: (ev) => sessionEvs.push(ev)
+        });
+        const bigSection = '[Lore]\n' + '世界书超长设定文本内容。'.repeat(5500);
+        const res = await chunkFetch('/api/backends/chat-completions/generate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                chat_completion_source: 'custom',
+                custom_url: ACP_SENTINEL_URL,
+                model: 'gemini-4-neon-high',
+                stream: true,
+                messages: [
+                    { role: 'system', content: '系统设定' },
+                    { role: 'user', content: bigSection }
+                ]
+            })
+        });
+        const sseOut = await res.text();
+        assert.ok(sessionEvs[0]?.chunked?.chunkCount >= 2, '应触发分片并向前端通知分片数');
+        assert.ok(!sseOut.includes('已收到'), '前置片回复不得泄漏进酒馆流');
+        assert.ok(!sseOut.includes('前置分片思考_应隐藏'), '前置片思考不得泄漏进酒馆流');
+        assert.ok(sseOut.includes('你好，旅人！'), '最终片正文应正常流式输出');
+        const logs = (await fs.readFile(promptLogFile, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+        assert.equal(logs.length, sessionEvs[0].chunked.chunkCount);
+    });
+
+    await checkAsync('持久化会话跨进程 session/resume + 强制 session/set_model 还原 + 失败回退重建', async () => {
+        const resumeUserDir = path.join(tmpDir, 'resume-user');
+        const resumeHome = path.join(resumeUserDir, 'acp-home');
+        await fs.mkdir(path.join(resumeHome, '.gemini'), { recursive: true });
+        await fs.writeFile(path.join(resumeHome, '.gemini', 'mock-authed'), '1', 'utf8');
+
+        const makeBridge = () => new AcpRuntimeBridge({
+            dataDir: resumeUserDir,
+            homeDir: resumeHome,
+            workspaceDir: path.join(resumeUserDir, 'acp-workspace'),
+            binary: process.execPath,
+            args: [mockAcpScript],
+            loginArgs: [mockLoginScript],
+            enableUsageCli: false
+        });
+
+        await fs.writeFile(rpcLogFile, '', 'utf8');
+        const b1 = makeBridge();
+        const r1 = await b1.runChatTurn({
+            conversationKey: 'char::200::resume-chat',
+            model: 'claude-sonnet-4-6',
+            messages: [
+                { role: 'system', content: '人设' },
+                { role: 'user', content: '第一句话' }
+            ]
+        });
+        assert.equal(r1.sessionReused, false);
+        assert.equal(r1.modelId, 'claude-sonnet-4-6');
+        await b1.dispose();
+
+        // 模拟插件重启 / 进程销毁后重建 Bridge：应自动从 acp-sessions.json 加载并调用 session/resume + 重设模型
+        await fs.writeFile(rpcLogFile, '', 'utf8');
+        const b2 = makeBridge();
+        const r2 = await b2.runChatTurn({
+            conversationKey: 'char::200::resume-chat',
+            model: 'claude-sonnet-4-6',
+            messages: [
+                { role: 'system', content: '人设' },
+                { role: 'user', content: '第一句话' },
+                { role: 'assistant', content: '你好，旅人！欢迎来到酒馆。' },
+                { role: 'user', content: '第二句话' }
+            ]
+        });
+        assert.equal(r2.sessionReused, true, '跨 Bridge 实例应通过 session/resume 复用原会话');
+        assert.equal(r2.sessionId, r1.sessionId);
+        assert.equal(r2.modelId, 'claude-sonnet-4-6');
+
+        const rpcEvents = (await fs.readFile(rpcLogFile, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+        assert.ok(rpcEvents.some(e => e.method === 'session/resume' && e.sid === r1.sessionId), '应调用 session/resume');
+        assert.ok(rpcEvents.some(e => e.method === 'session/set_model' && e.sid === r1.sessionId && e.modelId === 'claude-sonnet-4-6'), 'resume 后必须强制重新调用 session/set_model 还原模型');
+        await b2.dispose();
+
+        // 模拟远端 session 丢失时，session/resume 失败并优雅回退为重建新会话
+        const mockSessionsPath = path.join(resumeHome, '.gemini', 'mock-sessions.json');
+        const oldMockState = JSON.parse(await fs.readFile(mockSessionsPath, 'utf8'));
+        await fs.writeFile(mockSessionsPath, JSON.stringify({ seq: oldMockState.seq, map: {} }), 'utf8');
+        const b3 = makeBridge();
+        const r3 = await b3.runChatTurn({
+            conversationKey: 'char::200::resume-chat',
+            model: 'claude-sonnet-4-6',
+            messages: [
+                { role: 'system', content: '人设' },
+                { role: 'user', content: '第一句话' },
+                { role: 'assistant', content: '你好，旅人！欢迎来到酒馆。' },
+                { role: 'user', content: '第二句话' },
+                { role: 'assistant', content: '你好，旅人！欢迎来到酒馆。' },
+                { role: 'user', content: '第三句话' }
+            ]
+        });
+        assert.equal(r3.sessionReused, false, 'session/resume 找不到会话时应回退创建新会话');
+        assert.notEqual(r3.sessionId, r1.sessionId);
+        await b3.dispose();
+    });
 } finally {
     await plugin.exit();
     await new Promise((resolve) => server.close(resolve));
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
 
 console.log(`\n结果: ${failed ? '失败' : '通过'} — ${passed}/${passed + failed} 项断言`);

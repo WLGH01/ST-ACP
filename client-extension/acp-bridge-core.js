@@ -52,6 +52,9 @@ export const translateAcpError = (message, statusCode = 0, code = '', acpStatus 
     if (code === 'ACP_MODEL_UNAVAILABLE' || statusCode === 503 || lower.includes('model unavailable')) {
         return 'Google Antigravity 上游模型暂时不可用并已熔断重试循环，请稍后重试或切换其他模型';
     }
+    if (code === 'ACP_PROMPT_TOO_LARGE' || statusCode === 413) {
+        return raw || '单轮提示词体积过大，已超出安全分片上限，请开启「长对话前情总结」归档旧楼层或精简世界书后再试';
+    }
     if (statusCode === 504 || lower.includes('timeout') || lower.includes('超时')) {
         return raw || 'Antigravity ACP 响应超时，请稍后重试';
     }
@@ -236,7 +239,7 @@ const makeJsonResponse = (obj, status = 200) => new Response(JSON.stringify(obj)
  * 将原生 `/api/plugins/antigravity-acp/chat` 的 SSE 流转换为 SillyTavern 前端
  * `CUSTOM` Chat Completion 解析器原生识别的 SSE 流（支持 reasoning_content / content / usage / [DONE]）。
  */
-export const adaptAcpSseToStStream = (acpResponse, { model = '', turnId = '', signal = null, onSession, onUsage, onFinally } = {}) => {
+export const adaptAcpSseToStStream = (acpResponse, { model = '', turnId = '', signal = null, onSession, onUsage, onContextUsage, onFinally } = {}) => {
     const encoder = new TextEncoder();
     const decoder = new TextDecoder();
     const reader = acpResponse.body.getReader();
@@ -317,6 +320,13 @@ export const adaptAcpSseToStStream = (acpResponse, { model = '', turnId = '', si
                         lastUsage = payload.usage;
                         onUsage?.(payload.usage);
                     }
+                    return;
+                }
+                if (eventName === 'context_usage') {
+                    onContextUsage?.({
+                        used: Number(payload.used) || 0,
+                        size: Number(payload.size) || 0
+                    });
                     return;
                 }
                 if (eventName === 'done') {
@@ -413,6 +423,7 @@ export const createStAcpFetchInterceptor = ({
     getRolloverSummary = () => '',
     onSessionEvent = null,
     onUsageEvent = null,
+    onContextUsage = null,
     onStatusError = null
 }) => {
     const buildHeaders = (initHeaders) => {
@@ -563,6 +574,9 @@ export const createStAcpFetchInterceptor = ({
                     },
                     onUsage: (usage) => {
                         if (!isQuiet && !isTest) onUsageEvent?.(usage);
+                    },
+                    onContextUsage: (ctxUsage) => {
+                        if (!isQuiet && !isTest) onContextUsage?.(ctxUsage);
                     },
                     onFinally: () => {
                         init?.signal?.removeEventListener('abort', onAbort);

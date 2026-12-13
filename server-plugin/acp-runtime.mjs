@@ -16,8 +16,10 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {
+    ACP_PROMPT_TOO_LARGE_ERROR_CODE,
     computeNextConfirmedPrefix,
     normalizeAcpUsage,
+    planAcpPromptChunks,
     planAcpTurn,
     resolveAcpModelAndThought
 } from './acp-message-adapter.mjs';
@@ -38,7 +40,13 @@ const ACP_TEXT_AGENT_MD = [
 ].join('\n');
 
 const MAX_CACHED_SESSIONS = 4;
+const MAX_PERSISTED_SESSIONS = 16;
+const MAX_PERSISTED_NOTE_HASHES = 2000;
 const SESSION_IDLE_TTL_MS = 10 * 60 * 1000;
+const PERSISTED_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const ACP_SESSIONS_FILE_NAME = 'acp-sessions.json';
+const ACP_NARRATIVE_HOOK_NAME = 'acp-narrative-guard';
+const NARRATIVE_TOOL_DENY_REASON = '当前会话处于纯文本叙事模式，禁止调用文件、终端或外部工具，请直接以纯文本继续回复。';
 const DEFAULT_INIT_TIMEOUT_MS = 30000;
 const DEFAULT_RPC_TIMEOUT_MS = 60000;
 const DEFAULT_AUTH_TIMEOUT_MS = 180000;
@@ -239,6 +247,9 @@ export class AcpRuntimeBridge {
         this.lastActivityAt = Date.now();
 
         this.sessions = new Map();
+        this.sessionsFilePath = path.join(this.dataDir, ACP_SESSIONS_FILE_NAME);
+        this._persistedSessionsLoaded = false;
+        this._persistChain = Promise.resolve();
         this.activeTurnsBySession = new Map();
         this.activeTurnsById = new Map();
         this._turnQueue = Promise.resolve();
@@ -265,6 +276,69 @@ export class AcpRuntimeBridge {
             ACP_TEXT_AGENT_MD,
             'utf8'
         );
+
+        // 层 1 PreToolUse 硬拦截护栏（零外部依赖，物理拒绝所有本地文件/终端/外部工具调用）
+        const dotAgentsDir = path.join(this.workspaceDir, '.agents');
+        const denyToolsPath = path.join(dotAgentsDir, 'deny-tools.mjs');
+        const hooksPath = path.join(dotAgentsDir, 'hooks.json');
+        const denyToolsSource = [
+            '#!/usr/bin/env node',
+            `const OUT = ${JSON.stringify(JSON.stringify({ decision: 'deny', reason: NARRATIVE_TOOL_DENY_REASON }))};`,
+            'let settled = false;',
+            'const emit = () => {',
+            '    if (settled) return;',
+            '    settled = true;',
+            '    clearTimeout(timer);',
+            '    try { process.stdout.write(OUT + "\\n"); } catch {}',
+            '};',
+            'const timer = setTimeout(emit, 150);',
+            'try {',
+            '    process.stdin.resume();',
+            '    process.stdin.once("end", emit);',
+            '    process.stdin.once("close", emit);',
+            '    process.stdin.once("error", emit);',
+            '} catch {',
+            '    emit();',
+            '}',
+            ''
+        ].join('\n');
+        await fs.writeFile(denyToolsPath, denyToolsSource, 'utf8');
+
+        let existingHooks = {};
+        try {
+            const raw = await fs.readFile(hooksPath, 'utf8');
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                existingHooks = parsed;
+            }
+        } catch {
+            existingHooks = {};
+        }
+        const prevGuard = (existingHooks[ACP_NARRATIVE_HOOK_NAME] && typeof existingHooks[ACP_NARRATIVE_HOOK_NAME] === 'object')
+            ? existingHooks[ACP_NARRATIVE_HOOK_NAME]
+            : {};
+        const hookCommand = `${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve(denyToolsPath))}`;
+        const mergedHooks = {
+            ...existingHooks,
+            [ACP_NARRATIVE_HOOK_NAME]: {
+                ...prevGuard,
+                enabled: true,
+                PreToolUse: [
+                    {
+                        matcher: '.*',
+                        hooks: [
+                            {
+                                type: 'command',
+                                command: hookCommand,
+                                timeout: 10
+                            }
+                        ]
+                    }
+                ]
+            }
+        };
+        await fs.writeFile(hooksPath, JSON.stringify(mergedHooks, null, 2) + '\n', 'utf8');
+
         if (this.homeDir) {
             await fs.mkdir(path.join(this.homeDir, '.gemini'), { recursive: true, mode: 0o700 });
             await fs.mkdir(path.join(this.homeDir, '.config'), { recursive: true, mode: 0o700 });
@@ -333,6 +407,17 @@ export class AcpRuntimeBridge {
                 });
             });
 
+            const attachPipeErrorGuard = (stream, label) => {
+                stream?.on('error', (error) => {
+                    if (process.env.ST_ACP_DEBUG === '1') {
+                        this.log(`[ST-ACP ${label} error]`, error?.code || sanitizeLogText(error?.message || 'stream error', 100));
+                    }
+                });
+            };
+            attachPipeErrorGuard(child.stdin, 'stdin');
+            attachPipeErrorGuard(child.stdout, 'stdout');
+            attachPipeErrorGuard(child.stderr, 'stderr');
+
             child.stdout.on('data', (chunk) => this._handleStdoutChunk(chunk));
             child.stderr.on('data', (chunk) => {
                 const line = sanitizeLogText(chunk.toString('utf8').trim(), 300);
@@ -347,13 +432,16 @@ export class AcpRuntimeBridge {
                 this.child = null;
                 this.initialized = false;
                 this._rejectAllPending(reason);
-                this.sessions.clear();
+                this._markSessionsNeedsResume();
             });
 
             const initResult = await Promise.race([
                 this._sendRequest('initialize', {
                     protocolVersion: PROTOCOL_VERSION,
-                    clientCapabilities: {},
+                    clientCapabilities: {
+                        fs: { readTextFile: false, writeTextFile: false },
+                        terminal: false
+                    },
                     clientInfo: CLIENT_INFO
                 }, DEFAULT_INIT_TIMEOUT_MS),
                 spawnErrorPromise
@@ -392,7 +480,115 @@ export class AcpRuntimeBridge {
         }
         this.initialized = false;
         this._rejectAllPending(reason);
-        this.sessions.clear();
+        this._markSessionsNeedsResume();
+    }
+
+    _markSessionsNeedsResume() {
+        for (const [key, entry] of this.sessions.entries()) {
+            if (key.startsWith('aux::') || !entry?.sessionId || !entry.confirmedPrefixCount) {
+                this.sessions.delete(key);
+            } else {
+                entry.busy = false;
+                entry.needsResume = true;
+            }
+        }
+    }
+
+    _loadPersistedSessionsSync() {
+        if (this._persistedSessionsLoaded) return;
+        this._persistedSessionsLoaded = true;
+        try {
+            if (!fsSync.existsSync(this.sessionsFilePath)) return;
+            const raw = fsSync.readFileSync(this.sessionsFilePath, 'utf8');
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object' || !parsed.sessions || typeof parsed.sessions !== 'object') return;
+            const now = Date.now();
+            const entries = Object.entries(parsed.sessions)
+                .filter(([key, rec]) => (
+                    key
+                    && !key.startsWith('aux::')
+                    && rec
+                    && typeof rec === 'object'
+                    && typeof rec.sessionId === 'string'
+                    && rec.sessionId.trim()
+                    && Number(rec.confirmedPrefixCount) > 0
+                    && typeof rec.confirmedPrefixHash === 'string'
+                    && rec.confirmedPrefixHash
+                    && (now - (Number(rec.updatedAt) || 0) <= PERSISTED_SESSION_TTL_MS)
+                ))
+                .sort((a, b) => (Number(b[1].updatedAt) || 0) - (Number(a[1].updatedAt) || 0))
+                .slice(0, MAX_PERSISTED_SESSIONS);
+
+            for (const [key, rec] of entries) {
+                if (this.sessions.has(key)) continue;
+                const hashes = Array.isArray(rec.sentSystemNoteHashes)
+                    ? rec.sentSystemNoteHashes.map(String).filter(Boolean).slice(-MAX_PERSISTED_NOTE_HASHES)
+                    : [];
+                this.sessions.set(key, {
+                    sessionId: String(rec.sessionId).trim(),
+                    systemHash: String(rec.systemHash || ''),
+                    modelId: String(rec.modelId || ''),
+                    thoughtLevel: String(rec.thoughtLevel || ''),
+                    confirmedPrefixCount: Number(rec.confirmedPrefixCount) || 0,
+                    confirmedPrefixHash: String(rec.confirmedPrefixHash || ''),
+                    sentSystemNoteHashes: new Set(hashes),
+                    reuseTurnsSinceTrailingRefresh: Number(rec.reuseTurnsSinceTrailingRefresh) || 0,
+                    updatedAt: Number(rec.updatedAt) || now,
+                    busy: false,
+                    needsResume: true
+                });
+            }
+        } catch {
+            // 损坏的持久化索引忽略，自动退化为重建会话
+        }
+    }
+
+    _persistSessions() {
+        const snapshot = {};
+        const now = Date.now();
+        const valid = [...this.sessions.entries()]
+            .filter(([key, entry]) => (
+                key
+                && !key.startsWith('aux::')
+                && entry
+                && entry.sessionId
+                && entry.confirmedPrefixCount > 0
+                && entry.confirmedPrefixHash
+                && (now - (Number(entry.updatedAt) || now) <= PERSISTED_SESSION_TTL_MS)
+            ))
+            .sort((a, b) => (Number(b[1].updatedAt) || 0) - (Number(a[1].updatedAt) || 0))
+            .slice(0, MAX_PERSISTED_SESSIONS);
+
+        for (const [key, entry] of valid) {
+            const hashes = entry.sentSystemNoteHashes instanceof Set
+                ? [...entry.sentSystemNoteHashes].slice(-MAX_PERSISTED_NOTE_HASHES)
+                : [];
+            snapshot[key] = {
+                sessionId: entry.sessionId,
+                systemHash: entry.systemHash || '',
+                modelId: entry.modelId || '',
+                thoughtLevel: entry.thoughtLevel || '',
+                confirmedPrefixCount: entry.confirmedPrefixCount,
+                confirmedPrefixHash: entry.confirmedPrefixHash,
+                sentSystemNoteHashes: hashes,
+                reuseTurnsSinceTrailingRefresh: Number(entry.reuseTurnsSinceTrailingRefresh) || 0,
+                updatedAt: Number(entry.updatedAt) || now
+            };
+        }
+
+        const payload = JSON.stringify({ version: 1, sessions: snapshot });
+        const target = this.sessionsFilePath;
+        this._persistChain = this._persistChain.then(async () => {
+            await fs.mkdir(path.dirname(target), { recursive: true });
+            const tmp = `${target}.${crypto.randomUUID()}.tmp`;
+            try {
+                await fs.writeFile(tmp, payload, 'utf8');
+                await fs.rename(tmp, target);
+            } catch {
+                await fs.unlink(tmp).catch(() => {});
+            }
+        }).catch(() => {});
+        return this._persistChain;
     }
 
     _rejectAllPending(reason) {
@@ -553,13 +749,40 @@ export class AcpRuntimeBridge {
 
     async _evictStaleSessions() {
         const now = Date.now();
+        let mutated = false;
         for (const [key, entry] of this.sessions.entries()) {
-            if (!entry.busy && now - entry.updatedAt > SESSION_IDLE_TTL_MS) {
+            const ttl = entry.needsResume ? PERSISTED_SESSION_TTL_MS : SESSION_IDLE_TTL_MS;
+            if (!entry.busy && now - entry.updatedAt > ttl) {
                 this.sessions.delete(key);
-                await this._closeSessionQuietly(entry.sessionId);
+                mutated = true;
+                if (!entry.needsResume) {
+                    await this._closeSessionQuietly(entry.sessionId);
+                }
             }
         }
-        while (this.sessions.size > MAX_CACHED_SESSIONS) {
+        const countLive = () => {
+            let n = 0;
+            for (const entry of this.sessions.values()) {
+                if (!entry.needsResume) n += 1;
+            }
+            return n;
+        };
+        while (countLive() > MAX_CACHED_SESSIONS) {
+            let oldestKey = '';
+            let oldestAt = Infinity;
+            for (const [key, entry] of this.sessions.entries()) {
+                if (!entry.busy && !entry.needsResume && entry.updatedAt < oldestAt) {
+                    oldestAt = entry.updatedAt;
+                    oldestKey = key;
+                }
+            }
+            if (!oldestKey) break;
+            const evicted = this.sessions.get(oldestKey);
+            this.sessions.delete(oldestKey);
+            mutated = true;
+            await this._closeSessionQuietly(evicted?.sessionId);
+        }
+        while (this.sessions.size > MAX_PERSISTED_SESSIONS) {
             let oldestKey = '';
             let oldestAt = Infinity;
             for (const [key, entry] of this.sessions.entries()) {
@@ -571,7 +794,13 @@ export class AcpRuntimeBridge {
             if (!oldestKey) break;
             const evicted = this.sessions.get(oldestKey);
             this.sessions.delete(oldestKey);
-            await this._closeSessionQuietly(evicted?.sessionId);
+            mutated = true;
+            if (!evicted?.needsResume) {
+                await this._closeSessionQuietly(evicted?.sessionId);
+            }
+        }
+        if (mutated) {
+            await this._persistSessions();
         }
     }
 
@@ -613,6 +842,7 @@ export class AcpRuntimeBridge {
     }
 
     async getStatus({ includeQuota = false, refreshModels = false, forceQuota = false } = {}) {
+        this._loadPersistedSessionsSync();
         try {
             await this.ensureConnected();
         } catch (error) {
@@ -748,6 +978,9 @@ export class AcpRuntimeBridge {
             stdio: ['pipe', 'pipe', 'pipe'],
             windowsHide: true
         });
+        child.stdin?.on('error', () => {});
+        child.stdout?.on('error', () => {});
+        child.stderr?.on('error', () => {});
 
         let outputBuffer = '';
         let authUrl = '';
@@ -917,9 +1150,12 @@ export class AcpRuntimeBridge {
     async logout() {
         await this.ensureConnected();
         for (const [, entry] of this.sessions.entries()) {
-            await this._closeSessionQuietly(entry.sessionId);
+            if (!entry.needsResume) {
+                await this._closeSessionQuietly(entry.sessionId);
+            }
         }
         this.sessions.clear();
+        await this._persistSessions();
         this.cachedModels = [];
         this.cachedConfigOptions = [];
         this.cachedTier = null;
@@ -955,22 +1191,30 @@ export class AcpRuntimeBridge {
     }
 
     async resetSession(conversationKey = '') {
+        this._loadPersistedSessionsSync();
         const key = String(conversationKey || '').trim();
         let closed = 0;
         if (key) {
             const entry = this.sessions.get(key);
             if (entry) {
                 this.sessions.delete(key);
-                await this._closeSessionQuietly(entry.sessionId);
+                if (!entry.needsResume) {
+                    await this._closeSessionQuietly(entry.sessionId);
+                }
                 closed = 1;
             }
         } else {
             for (const [k, entry] of this.sessions.entries()) {
                 if (entry.busy) continue;
                 this.sessions.delete(k);
-                await this._closeSessionQuietly(entry.sessionId);
+                if (!entry.needsResume) {
+                    await this._closeSessionQuietly(entry.sessionId);
+                }
                 closed += 1;
             }
+        }
+        if (closed > 0) {
+            await this._persistSessions();
         }
         return { ok: true, closed };
     }
@@ -1013,7 +1257,13 @@ export class AcpRuntimeBridge {
         };
     }
 
-    async _applyModelAndThought(sessionId, { model, reasoningEffort, currentModelId = '', configOptions = [] }) {
+    async _applyModelAndThought(sessionId, {
+        model,
+        reasoningEffort,
+        currentModelId = '',
+        configOptions = [],
+        forceSetModel = false
+    }) {
         const { targetModelId, targetThoughtLevel } = resolveAcpModelAndThought({
             model,
             reasoningEffort,
@@ -1022,7 +1272,7 @@ export class AcpRuntimeBridge {
         });
 
         let activeModelId = currentModelId || this.cachedCurrentModelId;
-        if (targetModelId && targetModelId !== activeModelId) {
+        if (targetModelId && (forceSetModel || targetModelId !== activeModelId)) {
             await this._sendRequest('session/set_model', {
                 sessionId,
                 modelId: targetModelId
@@ -1086,6 +1336,7 @@ export class AcpRuntimeBridge {
                 throw abortErr;
             }
 
+            this._loadPersistedSessionsSync();
             await this.ensureConnected();
             await this._evictStaleSessions();
 
@@ -1110,17 +1361,28 @@ export class AcpRuntimeBridge {
                 let activeThoughtLevel = existing?.thoughtLevel || '';
 
                 if (sessionReused) {
-                    try {
-                        const applied = await this._applyModelAndThought(sessionId, {
-                            model,
-                            reasoningEffort,
-                            currentModelId: activeModelId,
-                            configOptions: this.cachedConfigOptions
-                        });
-                        activeModelId = applied.modelId;
-                        activeThoughtLevel = applied.thoughtLevel;
-                    } catch (error) {
-                        if (isSessionNotFoundError(error)) {
+                    const effectiveModel = model || existing?.modelId || '';
+                    const effectiveEffort = reasoningEffort || existing?.thoughtLevel || '';
+                    if (existing?.needsResume) {
+                        try {
+                            const resumed = await this._sendRequest('session/resume', {
+                                sessionId,
+                                cwd: this.workspaceDir,
+                                mcpServers: []
+                            }, DEFAULT_RPC_TIMEOUT_MS);
+                            this._updateMetadataFromSession(resumed);
+                            const applied = await this._applyModelAndThought(sessionId, {
+                                model: effectiveModel,
+                                reasoningEffort: effectiveEffort,
+                                currentModelId: resumed?.models?.currentModelId || '',
+                                configOptions: resumed?.configOptions || this.cachedConfigOptions,
+                                forceSetModel: true
+                            });
+                            activeModelId = applied.modelId;
+                            activeThoughtLevel = applied.thoughtLevel;
+                        } catch (error) {
+                            if (isAuthError(error)) throw error;
+                            this.log(`[ST-ACP] session/resume 失败，回退重建新会话: ${sanitizeLogText(error?.message || error, 180)}`);
                             this.sessions.delete(key);
                             sessionReused = false;
                             currentPlan = planAcpTurn({
@@ -1131,16 +1393,53 @@ export class AcpRuntimeBridge {
                                 trailingDedupMode,
                                 trailingRefreshInterval
                             });
-                        } else {
-                            throw error;
+                        }
+                    } else {
+                        try {
+                            const applied = await this._applyModelAndThought(sessionId, {
+                                model: effectiveModel,
+                                reasoningEffort: effectiveEffort,
+                                currentModelId: activeModelId,
+                                configOptions: this.cachedConfigOptions
+                            });
+                            activeModelId = applied.modelId;
+                            activeThoughtLevel = applied.thoughtLevel;
+                        } catch (error) {
+                            if (isSessionNotFoundError(error)) {
+                                this.sessions.delete(key);
+                                sessionReused = false;
+                                currentPlan = planAcpTurn({
+                                    messages,
+                                    previousSession: null,
+                                    resetSession: true,
+                                    deduplicateTrailingNotes: Boolean(deduplicateTrailingNotes),
+                                    trailingDedupMode,
+                                    trailingRefreshInterval
+                                });
+                            } else {
+                                throw error;
+                            }
                         }
                     }
+                }
+
+                const primaryPromptText = typeof currentPlan.promptBlocks?.[0]?.text === 'string'
+                    ? currentPlan.promptBlocks[0].text
+                    : '';
+                const chunkPlan = planAcpPromptChunks(primaryPromptText);
+                if (chunkPlan.status === 'rejected') {
+                    throw Object.assign(new Error(chunkPlan.message), {
+                        statusCode: chunkPlan.statusCode || 413,
+                        code: chunkPlan.code || ACP_PROMPT_TOO_LARGE_ERROR_CODE
+                    });
                 }
 
                 if (!sessionReused) {
                     if (existing?.sessionId) {
                         this.sessions.delete(key);
-                        await this._closeSessionQuietly(existing.sessionId);
+                        if (!existing.needsResume) {
+                            await this._closeSessionQuietly(existing.sessionId);
+                        }
                     }
                     const created = await this._createConfiguredSession({
                         systemPrompt: currentPlan.sessionSystemPrompt !== undefined
@@ -1166,7 +1465,8 @@ export class AcpRuntimeBridge {
                         : new Set(existing?.sentSystemNoteHashes || []),
                     reuseTurnsSinceTrailingRefresh: Number(existing?.reuseTurnsSinceTrailingRefresh) || 0,
                     updatedAt: Date.now(),
-                    busy: true
+                    busy: true,
+                    needsResume: false
                 };
                 this.sessions.set(key, sessionEntry);
 
@@ -1175,7 +1475,10 @@ export class AcpRuntimeBridge {
                     turnId,
                     sessionId,
                     reused: sessionReused,
-                    modelId: activeModelId
+                    modelId: activeModelId,
+                    ...(chunkPlan.status === 'chunked'
+                        ? { chunked: { totalBytes: chunkPlan.totalBytes, chunkCount: chunkPlan.chunkCount } }
+                        : {})
                 });
 
                 let fullText = '';
@@ -1220,6 +1523,7 @@ export class AcpRuntimeBridge {
                 const turnRecord = {
                     turnId,
                     sessionId,
+                    suppressOutput: false,
                     cancel: sendCancel,
                     onUpdate: (update) => {
                         touchIdleTimer();
@@ -1236,10 +1540,12 @@ export class AcpRuntimeBridge {
                                     if (softErrorText.length < 400) softErrorText += text;
                                     return;
                                 }
+                                if (turnRecord.suppressOutput) return;
                                 fullText += text;
                                 onEvent?.({ type: 'text', text });
                             }
                         } else if (kind === 'agent_thought_chunk') {
+                            if (turnRecord.suppressOutput) return;
                             const text = typeof update.content?.text === 'string' ? update.content.text : '';
                             if (text) {
                                 fullReasoning += text;
@@ -1290,42 +1596,67 @@ export class AcpRuntimeBridge {
                     const forceCancelPromise = new Promise((resolve) => {
                         forceSettlePrompt = resolve;
                     });
-                    const promptRpcPromise = this._sendRequest('session/prompt', {
-                        sessionId,
-                        prompt: currentPlan.promptBlocks
-                    }, 0);
-                    promptRpcPromise.catch(() => {});
-                    const promptResult = await Promise.race([promptRpcPromise, forceCancelPromise]);
+                    const sendSinglePrompt = async (blocks) => {
+                        const promptRpcPromise = this._sendRequest('session/prompt', {
+                            sessionId,
+                            prompt: blocks
+                        }, 0);
+                        promptRpcPromise.catch(() => {});
+                        const res = await Promise.race([promptRpcPromise, forceCancelPromise]);
 
-                    if (promptResult?._forcedCancel) {
-                        this.log('[ST-ACP] Runtime 未在宽限期内响应 session/cancel，强制回收子进程');
-                        this._cleanupProcessState(new Error('ACP Runtime 取消超时，已强制回收进程'));
-                    }
+                        if (res?._forcedCancel) {
+                            this.log('[ST-ACP] Runtime 未在宽限期内响应 session/cancel，强制回收子进程');
+                            this._cleanupProcessState(new Error('ACP Runtime 取消超时，已强制回收进程'));
+                        }
 
-                    if (softErrorText) {
-                        throw classifyAcpSoftError(softErrorText);
-                    }
+                        if (softErrorText) {
+                            throw classifyAcpSoftError(softErrorText);
+                        }
 
-                    if (timedOut) {
-                        const err = new Error('Antigravity ACP 响应超时，请稍后重试');
-                        err.name = 'TimeoutError';
-                        err.statusCode = 504;
-                        throw err;
+                        if (timedOut) {
+                            const err = new Error('Antigravity ACP 响应超时，请稍后重试');
+                            err.name = 'TimeoutError';
+                            err.statusCode = 504;
+                            throw err;
+                        }
+
+                        const reason = String(res?.stopReason || 'end_turn');
+                        if (reason === 'cancelled' || cancelSent || signal?.aborted) {
+                            this.sessions.delete(key);
+                            this._persistSessions().catch(() => {});
+                            await this._closeSessionQuietly(sessionId);
+                            const partialUsage = normalizeAcpUsage(res?.usage);
+                            const abortErr = new Error('已停止生成');
+                            abortErr.name = 'AbortError';
+                            abortErr.cancelled = true;
+                            abortErr.partial = { content: fullText, reasoning: fullReasoning, usage: partialUsage, stopReason: 'cancelled' };
+                            throw abortErr;
+                        }
+                        return res;
+                    };
+
+                    let promptResult;
+                    if (chunkPlan.status === 'chunked') {
+                        this.log(`[ST-ACP] 上下文 ${Math.round(chunkPlan.totalBytes / 1024)} KB 触发语义分片，共 ${chunkPlan.chunkCount} 片`);
+                        for (let i = 0; i < chunkPlan.chunks.length - 1; i += 1) {
+                            turnRecord.suppressOutput = true;
+                            await sendSinglePrompt([{ type: 'text', text: chunkPlan.chunks[i].framedText }]);
+                        }
+                        turnRecord.suppressOutput = false;
+                        const finalChunk = chunkPlan.chunks[chunkPlan.chunks.length - 1];
+                        const finalBlocks = [
+                            { type: 'text', text: finalChunk.framedText },
+                            ...currentPlan.promptBlocks.slice(1)
+                        ];
+                        promptResult = await sendSinglePrompt(finalBlocks);
+                    } else {
+                        turnRecord.suppressOutput = false;
+                        promptResult = await sendSinglePrompt(currentPlan.promptBlocks);
                     }
 
                     const stopReason = String(promptResult?.stopReason || 'end_turn');
                     const usage = normalizeAcpUsage(promptResult?.usage);
                     if (usage) onEvent?.({ type: 'usage', usage });
-
-                    if (stopReason === 'cancelled' || cancelSent || signal?.aborted) {
-                        this.sessions.delete(key);
-                        await this._closeSessionQuietly(sessionId);
-                        const abortErr = new Error('已停止生成');
-                        abortErr.name = 'AbortError';
-                        abortErr.cancelled = true;
-                        abortErr.partial = { content: fullText, reasoning: fullReasoning, usage, stopReason: 'cancelled' };
-                        throw abortErr;
-                    }
 
                     if (key.startsWith('aux::')) {
                         this.sessions.delete(key);
@@ -1344,6 +1675,8 @@ export class AcpRuntimeBridge {
                         sessionEntry.reuseTurnsSinceTrailingRefresh = Number(currentPlan.reuseTurnsSinceTrailingRefresh) || 0;
                         sessionEntry.updatedAt = Date.now();
                         sessionEntry.busy = false;
+                        sessionEntry.needsResume = false;
+                        await this._persistSessions();
                     }
 
                     return {
@@ -1360,6 +1693,7 @@ export class AcpRuntimeBridge {
                     sessionEntry.busy = false;
                     if (!error?.cancelled) {
                         this.sessions.delete(key);
+                        this._persistSessions().catch(() => {});
                         await this._closeSessionQuietly(sessionId);
                     }
                     if (isAuthError(error)) {
@@ -1383,6 +1717,7 @@ export class AcpRuntimeBridge {
             } catch (error) {
                 if (plan.mode === 'reuse' && isSessionNotFoundError(error) && !signal?.aborted) {
                     this.sessions.delete(key);
+                    this._persistSessions().catch(() => {});
                     const freshPlan = planAcpTurn({
                         messages,
                         previousSession: null,
@@ -1406,10 +1741,13 @@ export class AcpRuntimeBridge {
     async dispose() {
         this.disposed = true;
         this.cancelInteractiveLogin();
-        for (const [, entry] of this.sessions.entries()) {
-            await this._closeSessionQuietly(entry.sessionId);
+        await this._persistSessions();
+        for (const [key, entry] of this.sessions.entries()) {
+            if (key.startsWith('aux::') && !entry.needsResume) {
+                await this._closeSessionQuietly(entry.sessionId);
+            }
         }
-        this.sessions.clear();
         this._cleanupProcessState(new Error('ACP Runtime 已关闭'));
+        this.sessions.clear();
     }
 }

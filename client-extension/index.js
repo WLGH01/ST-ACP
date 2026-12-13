@@ -53,6 +53,8 @@ const state = {
     lastSessionId: '',
     lastSessionReused: false,
     lastUsage: null,
+    lastContextUsage: null,
+    lastChunkCount: 0,
     pendingAuthUrl: '',
     pendingLoginSessionId: '',
     pendingAuthMessage: ''
@@ -186,6 +188,7 @@ if (!window.__ST_ACP_FETCH_PATCHED__) {
         onSessionEvent: (info) => {
             state.lastSessionId = String(info?.sessionId || '');
             state.lastSessionReused = Boolean(info?.reused);
+            state.lastChunkCount = Number(info?.chunked?.chunkCount) || 0;
             renderAllPanels();
         },
         onUsageEvent: (usage) => {
@@ -197,6 +200,14 @@ if (!window.__ST_ACP_FETCH_PATCHED__) {
                     cachedTokens,
                     hitRatePct: Math.round((cachedTokens / promptTokens) * 1000) / 10
                 };
+                renderAllPanels();
+            }
+        },
+        onContextUsage: (ctxUsage) => {
+            const size = Number(ctxUsage?.size) || 0;
+            const used = Number(ctxUsage?.used) || 0;
+            if (size > 0) {
+                state.lastContextUsage = { used, size };
                 renderAllPanels();
             }
         },
@@ -408,6 +419,9 @@ const logoutAcp = async () => {
         state.activeSessions = 0;
         state.lastSessionId = '';
         state.lastSessionReused = false;
+        state.lastUsage = null;
+        state.lastContextUsage = null;
+        state.lastChunkCount = 0;
         state.error = '已退出登录，请重新授权';
         notify('success', '已退出 Google Antigravity 登录');
     } catch (error) {
@@ -755,10 +769,13 @@ const renderControlCardHtml = (scope) => {
         `
         : '';
 
+    const formatCompactTokens = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(n));
     const metaParts = [];
     if (state.runtimeName) metaParts.push(`<code>${escapeHtml(state.runtimeName)} ${escapeHtml(state.runtimeVersion)}</code>`);
     if (state.lastSessionId) metaParts.push(`会话 <code>${escapeHtml(state.lastSessionId.slice(0, 10))}</code> · ${state.lastSessionReused ? '已复用' : '新会话'}`);
     if (state.lastUsage) metaParts.push(`命中率 <b>${escapeHtml(state.lastUsage.hitRatePct)}%</b>`);
+    if (state.lastContextUsage?.size > 0) metaParts.push(`上下文 ${escapeHtml(formatCompactTokens(state.lastContextUsage.used))}/${escapeHtml(formatCompactTokens(state.lastContextUsage.size))}`);
+    if (state.lastChunkCount > 1) metaParts.push(`分片 ${escapeHtml(state.lastChunkCount)} 段`);
 
     const ctx = getContextSafe();
     const visibleFloors = Array.isArray(ctx?.chat) ? ctx.chat.filter(m => m && !m.is_system).length : 0;
@@ -1072,6 +1089,8 @@ const mountUi = () => {
                 state.lastSessionId = '';
                 state.lastSessionReused = false;
                 state.lastUsage = null;
+                state.lastContextUsage = null;
+                state.lastChunkCount = 0;
                 renderAllPanels();
             });
         }

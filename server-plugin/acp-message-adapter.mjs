@@ -8,6 +8,7 @@
 //      - 分叉：自动关闭旧会话并创建干净的新会话完整同步上下文
 //   3. 将 ACP 返回的 usage / models / thought_level 映射为 SillyTavern 兼容结构。
 
+import { Buffer } from 'node:buffer';
 import crypto from 'node:crypto';
 
 const DATA_URL_IMAGE_RE = /^data:(image\/[a-z0-9.+-]+);base64,([a-z0-9+/=\s]+)$/i;
@@ -233,12 +234,17 @@ export const buildAcpPromptBlocks = ({ entries, leadingSystem = [], trailingSyst
 
     if (incremental) {
         const singlePureUserTurn = list.length === 1 && list[0].role === 'user';
+        const trailingArray = Array.isArray(trailingSystemNotes) ? trailingSystemNotes : [];
         for (const entry of list) {
             const notesBlock = formatSystemNotesBlock(entry.precedingSystemNotes);
             if (notesBlock) textSections.push(notesBlock);
 
             if (singlePureUserTurn) {
-                if (entry.trimmedText) textSections.push(entry.trimmedText);
+                const coveredByTrailing = entry.trimmedText.length >= 80
+                    && trailingArray.some(note => normalizeLineEndings(note).includes(entry.trimmedText));
+                if (entry.trimmedText && !coveredByTrailing) {
+                    textSections.push(entry.trimmedText);
+                }
             } else {
                 const header = formatRoleHeader(entry);
                 textSections.push(entry.trimmedText ? `${header}\n${entry.trimmedText}` : header);
@@ -316,18 +322,28 @@ const isProtectedShortTailAnchor = (cleanNote) => (
     cleanNote.length <= BALANCED_SHORT_ANCHOR_MAX_CHARS || CORE_TAIL_ANCHOR_RE.test(cleanNote)
 );
 
+const splitSystemNoteParagraphs = (note) => {
+    const clean = trimNormalized(note);
+    if (!clean) return [];
+    const parts = clean.split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
+    return parts.length ? parts : [clean];
+};
+
 const collectSystemNoteHashes = ({ entries = [], trailingNotes = [] }) => {
     const hashes = new Set();
+    const recordNote = (note) => {
+        for (const paragraph of splitSystemNoteParagraphs(note)) {
+            hashes.add(sha256(paragraph));
+        }
+    };
     for (const entry of entries) {
         if (!Array.isArray(entry?.precedingSystemNotes)) continue;
         for (const note of entry.precedingSystemNotes) {
-            const clean = trimNormalized(note);
-            if (clean) hashes.add(sha256(clean));
+            recordNote(note);
         }
     }
     for (const note of trailingNotes) {
-        const clean = trimNormalized(note);
-        if (clean) hashes.add(sha256(clean));
+        recordNote(note);
     }
     return hashes;
 };
@@ -337,19 +353,27 @@ const takeUnseenSystemNotes = (notes, seenHashes, { mode = 'off', forceRefresh =
     for (const note of (Array.isArray(notes) ? notes : [])) {
         const clean = trimNormalized(note);
         if (!clean) continue;
-        const digest = sha256(clean);
-        const alreadySent = seenHashes.has(digest);
-        seenHashes.add(digest);
+        const paragraphs = splitSystemNoteParagraphs(clean);
         if (mode === 'off' || forceRefresh) {
+            for (const p of paragraphs) seenHashes.add(sha256(p));
             out.push(clean);
             continue;
         }
-        if (mode === 'balanced' && isProtectedShortTailAnchor(clean)) {
-            out.push(clean);
-            continue;
+        const kept = [];
+        for (const p of paragraphs) {
+            const digest = sha256(p);
+            const alreadySent = seenHashes.has(digest);
+            seenHashes.add(digest);
+            if (mode === 'balanced' && isProtectedShortTailAnchor(p)) {
+                kept.push(p);
+                continue;
+            }
+            if (!alreadySent) {
+                kept.push(p);
+            }
         }
-        if (!alreadySent) {
-            out.push(clean);
+        if (kept.length) {
+            out.push(kept.join('\n\n'));
         }
     }
     return out;
@@ -528,4 +552,170 @@ export const resolveAcpModelAndThought = ({ model, reasoningEffort, availableMod
     }
 
     return { targetModelId, targetThoughtLevel };
+};
+
+export const ACP_USER_INPUT_HARD_LIMIT_BYTES = 192_000;
+export const ACP_USER_INPUT_SAFE_CHUNK_BYTES = 180_000;
+export const ACP_USER_INPUT_MAX_CHUNKS = 6;
+export const ACP_PROMPT_TOO_LARGE_ERROR_CODE = 'ACP_PROMPT_TOO_LARGE';
+
+const utf8Bytes = (text) => Buffer.byteLength(String(text || ''), 'utf8');
+
+const buildLeadingChunkFrame = (index1, total) => (
+    `[上下文分片 ${index1}/${total}] 以下为本轮输入的第 ${index1}/${total} 部分，后续还有剩余内容。请先记住全部内容，仅回复「已收到」，不要提前开始正文创作或解释。\n\n`
+);
+
+const buildFinalChunkFrame = (total) => (
+    `[上下文分片 ${total}/${total} · 最后部分] 以上前置分片与以下内容共同构成完整的本轮输入，请结合全部内容直接完成回复。\n\n`
+);
+
+const framePromptChunk = (index1, total, rawBody) => (
+    (index1 < total ? buildLeadingChunkFrame(index1, total) : buildFinalChunkFrame(total)) + rawBody
+);
+
+const computeFramingReserveBytes = (maxChunks) => {
+    const upper = Math.max(2, Math.trunc(maxChunks) || ACP_USER_INPUT_MAX_CHUNKS);
+    let worst = utf8Bytes(buildFinalChunkFrame(upper));
+    for (let i = 1; i < upper; i += 1) {
+        worst = Math.max(worst, utf8Bytes(buildLeadingChunkFrame(i, upper)));
+    }
+    return worst + 64;
+};
+
+const splitCodepointsToBudget = (text, budgetBytes) => {
+    const out = [];
+    let current = '';
+    let currentBytes = 0;
+    for (const ch of text) {
+        const chBytes = utf8Bytes(ch);
+        if (current && currentBytes + chBytes > budgetBytes) {
+            out.push(current);
+            current = ch;
+            currentBytes = chBytes;
+        } else {
+            current += ch;
+            currentBytes += chBytes;
+        }
+    }
+    if (current) out.push(current);
+    return out;
+};
+
+const splitLosslessUnits = (text, budgetBytes) => {
+    const leafUnits = [];
+    const tier1 = text.split(/(?<=\n\n)(?=\[)/);
+    for (const u1 of tier1) {
+        if (!u1) continue;
+        if (utf8Bytes(u1) <= budgetBytes) {
+            leafUnits.push(u1);
+            continue;
+        }
+        const tier2 = u1.split(/(?<=<\/[a-zA-Z0-9_:-]+>\n)|(?<=\n\n)/);
+        for (const u2 of tier2) {
+            if (!u2) continue;
+            if (utf8Bytes(u2) <= budgetBytes) {
+                leafUnits.push(u2);
+                continue;
+            }
+            const tier3 = u2.split(/(?<=\n)|(?<=[。！？.!?])/);
+            for (const u3 of tier3) {
+                if (!u3) continue;
+                if (utf8Bytes(u3) <= budgetBytes) {
+                    leafUnits.push(u3);
+                    continue;
+                }
+                leafUnits.push(...splitCodepointsToBudget(u3, budgetBytes));
+            }
+        }
+    }
+    return leafUnits;
+};
+
+/**
+ * 针对底层 agy 单条 USER_INPUT 192KB 硬截断的四级无损语义分片器。
+ * 保证 chunks.map(c => c.rawBody).join('') === text 且每片 framedBytes <= maxChunkBytes。
+ */
+export const planAcpPromptChunks = (text, {
+    maxChunkBytes = ACP_USER_INPUT_SAFE_CHUNK_BYTES,
+    maxChunks = ACP_USER_INPUT_MAX_CHUNKS
+} = {}) => {
+    const rawText = String(text ?? '');
+    const safeMaxChunkBytes = Math.max(512, Math.trunc(Number(maxChunkBytes) || ACP_USER_INPUT_SAFE_CHUNK_BYTES));
+    const safeMaxChunks = Math.max(1, Math.trunc(Number(maxChunks) || ACP_USER_INPUT_MAX_CHUNKS));
+    const totalBytes = utf8Bytes(rawText);
+
+    if (totalBytes <= safeMaxChunkBytes) {
+        return {
+            status: 'single',
+            totalBytes,
+            text: rawText
+        };
+    }
+
+    const reserveBytes = computeFramingReserveBytes(safeMaxChunks);
+    const bodyBudgetBytes = safeMaxChunkBytes - reserveBytes;
+    if (bodyBudgetBytes < 64) {
+        return {
+            status: 'rejected',
+            reason: 'too_many_chunks',
+            code: ACP_PROMPT_TOO_LARGE_ERROR_CODE,
+            statusCode: 413,
+            totalBytes,
+            requiredChunks: Infinity,
+            maxChunks: safeMaxChunks,
+            message: `单轮提示词体积过大（${Math.round(totalBytes / 1024)} KB），超出单片安全上限。`
+        };
+    }
+
+    const units = splitLosslessUnits(rawText, bodyBudgetBytes);
+    const buckets = [];
+    let current = '';
+    let currentBytes = 0;
+    for (const unit of units) {
+        const unitBytes = utf8Bytes(unit);
+        if (current && currentBytes + unitBytes > bodyBudgetBytes) {
+            buckets.push(current);
+            current = unit;
+            currentBytes = unitBytes;
+        } else {
+            current += unit;
+            currentBytes += unitBytes;
+        }
+    }
+    if (current) buckets.push(current);
+
+    if (buckets.length > safeMaxChunks) {
+        const totalKb = Math.round(totalBytes / 1024);
+        return {
+            status: 'rejected',
+            reason: 'too_many_chunks',
+            code: ACP_PROMPT_TOO_LARGE_ERROR_CODE,
+            statusCode: 413,
+            totalBytes,
+            requiredChunks: buckets.length,
+            maxChunks: safeMaxChunks,
+            message: `本轮上下文过大（${totalKb} KB，需 ${buckets.length} 片，超出上限 ${safeMaxChunks} 片）。请开启「长对话前情总结」归档较早楼层或精简世界书后再试。`
+        };
+    }
+
+    const total = buckets.length;
+    const chunks = buckets.map((rawBody, index) => {
+        const framedText = framePromptChunk(index + 1, total, rawBody);
+        return {
+            index,
+            total,
+            rawBody,
+            framedText,
+            rawBytes: utf8Bytes(rawBody),
+            framedBytes: utf8Bytes(framedText),
+            isFinal: index === total - 1
+        };
+    });
+
+    return {
+        status: 'chunked',
+        totalBytes,
+        chunkCount: total,
+        chunks
+    };
 };

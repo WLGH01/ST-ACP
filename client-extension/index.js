@@ -401,6 +401,8 @@ const startLogin = async ({ forceCodeFlow = false } = {}) => {
         renderAllPanels({ forceConsole: true });
     }
 };
+
+const completeLogin = async (codeOrUrl) => {
     if (state.authBusy) return;
     const cleaned = String(codeOrUrl || '').trim();
     if (!cleaned) {

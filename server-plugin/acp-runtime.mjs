@@ -1357,6 +1357,7 @@ export class AcpRuntimeBridge {
             const executeWithPlan = async (currentPlan) => {
                 let sessionId = currentPlan.sessionId;
                 let sessionReused = currentPlan.mode === 'reuse';
+                let sessionResumed = false;
                 let activeModelId = existing?.modelId || '';
                 let activeThoughtLevel = existing?.thoughtLevel || '';
 
@@ -1380,10 +1381,12 @@ export class AcpRuntimeBridge {
                             });
                             activeModelId = applied.modelId;
                             activeThoughtLevel = applied.thoughtLevel;
+                            sessionResumed = true;
                         } catch (error) {
                             if (isAuthError(error)) throw error;
                             this.log(`[ST-ACP] session/resume 失败，回退重建新会话: ${sanitizeLogText(error?.message || error, 180)}`);
                             this.sessions.delete(key);
+                            this._persistSessions().catch(() => {});
                             sessionReused = false;
                             currentPlan = planAcpTurn({
                                 messages,
@@ -1407,6 +1410,7 @@ export class AcpRuntimeBridge {
                         } catch (error) {
                             if (isSessionNotFoundError(error)) {
                                 this.sessions.delete(key);
+                                this._persistSessions().catch(() => {});
                                 sessionReused = false;
                                 currentPlan = planAcpTurn({
                                     messages,
@@ -1433,9 +1437,10 @@ export class AcpRuntimeBridge {
                         code: chunkPlan.code || ACP_PROMPT_TOO_LARGE_ERROR_CODE
                     });
                 }
+                const chunkCount = chunkPlan.status === 'chunked' ? chunkPlan.chunkCount : 1;
 
                 if (!sessionReused) {
-                    if (existing?.sessionId) {
+                    if (existing?.sessionId && this.sessions.has(key)) {
                         this.sessions.delete(key);
                         if (!existing.needsResume) {
                             await this._closeSessionQuietly(existing.sessionId);
@@ -1458,12 +1463,14 @@ export class AcpRuntimeBridge {
                     systemHash: currentPlan.systemHash,
                     modelId: activeModelId,
                     thoughtLevel: activeThoughtLevel,
-                    confirmedPrefixCount: existing?.confirmedPrefixCount || 0,
-                    confirmedPrefixHash: existing?.confirmedPrefixHash || '',
-                    sentSystemNoteHashes: existing?.sentSystemNoteHashes instanceof Set
-                        ? new Set(existing.sentSystemNoteHashes)
-                        : new Set(existing?.sentSystemNoteHashes || []),
-                    reuseTurnsSinceTrailingRefresh: Number(existing?.reuseTurnsSinceTrailingRefresh) || 0,
+                    confirmedPrefixCount: sessionReused ? (existing?.confirmedPrefixCount || 0) : 0,
+                    confirmedPrefixHash: sessionReused ? (existing?.confirmedPrefixHash || '') : '',
+                    sentSystemNoteHashes: sessionReused
+                        ? (existing?.sentSystemNoteHashes instanceof Set
+                            ? new Set(existing.sentSystemNoteHashes)
+                            : new Set(existing?.sentSystemNoteHashes || []))
+                        : new Set(),
+                    reuseTurnsSinceTrailingRefresh: sessionReused ? (Number(existing?.reuseTurnsSinceTrailingRefresh) || 0) : 0,
                     updatedAt: Date.now(),
                     busy: true,
                     needsResume: false
@@ -1475,6 +1482,7 @@ export class AcpRuntimeBridge {
                     turnId,
                     sessionId,
                     reused: sessionReused,
+                    resumed: sessionResumed,
                     modelId: activeModelId,
                     ...(chunkPlan.status === 'chunked'
                         ? { chunked: { totalBytes: chunkPlan.totalBytes, chunkCount: chunkPlan.chunkCount } }
@@ -1484,6 +1492,7 @@ export class AcpRuntimeBridge {
                 let fullText = '';
                 let fullReasoning = '';
                 let softErrorText = '';
+                let lastContextUsage = null;
                 let cancelSent = false;
                 let timedOut = false;
                 let idleTimer = null;
@@ -1552,10 +1561,14 @@ export class AcpRuntimeBridge {
                                 onEvent?.({ type: 'thought', text });
                             }
                         } else if (kind === 'usage_update') {
-                            onEvent?.({
-                                type: 'context_usage',
+                            lastContextUsage = {
                                 used: Number(update.used) || 0,
                                 size: Number(update.size) || 0
+                            };
+                            onEvent?.({
+                                type: 'context_usage',
+                                used: lastContextUsage.used,
+                                size: lastContextUsage.size
                             });
                         }
                     }
@@ -1629,7 +1642,18 @@ export class AcpRuntimeBridge {
                             const abortErr = new Error('已停止生成');
                             abortErr.name = 'AbortError';
                             abortErr.cancelled = true;
-                            abortErr.partial = { content: fullText, reasoning: fullReasoning, usage: partialUsage, stopReason: 'cancelled' };
+                            abortErr.partial = {
+                                sessionId,
+                                sessionReused,
+                                sessionResumed,
+                                modelId: activeModelId,
+                                chunkCount,
+                                contextUsage: lastContextUsage,
+                                content: fullText,
+                                reasoning: fullReasoning,
+                                usage: partialUsage,
+                                stopReason: 'cancelled'
+                            };
                             throw abortErr;
                         }
                         return res;
@@ -1683,7 +1707,10 @@ export class AcpRuntimeBridge {
                         turnId,
                         sessionId,
                         sessionReused,
+                        sessionResumed,
                         modelId: activeModelId,
+                        chunkCount,
+                        contextUsage: lastContextUsage,
                         content: fullText,
                         reasoning: fullReasoning,
                         usage,

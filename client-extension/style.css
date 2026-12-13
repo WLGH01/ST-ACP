@@ -423,3 +423,323 @@
     margin: 0;
     line-height: 1.5;
 }
+
+.st-acp-btn-primary {
+    background: rgba(20, 184, 166, 0.22) !important;
+    border-color: rgba(45, 212, 191, 0.55) !important;
+    color: #5eead4 !important;
+    font-weight: 600;
+}
+
+.st-acp-console-card {
+    width: min(920px, 96vw);
+    max-height: 88vh;
+    padding: 0;
+    overflow: hidden;
+    gap: 0;
+    background: var(--SmartThemeBlurTintColor, #141820);
+    border-color: rgba(56, 189, 248, 0.28);
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+}
+
+.st-acp-console-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 12px 16px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(15, 23, 42, 0.55);
+}
+
+.st-acp-console-tabs {
+    display: flex;
+    gap: 6px;
+    padding: 8px 16px 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(15, 23, 42, 0.35);
+    overflow-x: auto;
+}
+
+.st-acp-tab-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 14px;
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 6px 6px 0 0;
+    background: transparent;
+    color: inherit;
+    opacity: 0.7;
+    font-size: 0.9em;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: opacity 0.15s ease, color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.st-acp-tab-btn:hover {
+    opacity: 0.95;
+    background: rgba(255, 255, 255, 0.04);
+}
+
+.st-acp-tab-btn.is-active {
+    opacity: 1;
+    color: #38bdf8;
+    border-bottom-color: #38bdf8;
+    background: rgba(56, 189, 248, 0.1);
+}
+
+.st-acp-console-body {
+    padding: 14px 16px;
+    overflow-y: auto;
+    flex: 1;
+    min-height: 0;
+}
+
+.st-acp-console-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 12px;
+}
+
+.st-acp-period-seg {
+    display: inline-grid;
+    grid-template-columns: repeat(4, minmax(54px, auto));
+    gap: 4px;
+    padding: 3px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.28);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.st-acp-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 10px;
+}
+
+.st-acp-kpi-card {
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 10px;
+    padding: 10px 12px;
+    background: rgba(255, 255, 255, 0.03);
+}
+
+.st-acp-kpi-label {
+    font-size: 0.78em;
+    opacity: 0.7;
+    margin-bottom: 4px;
+}
+
+.st-acp-kpi-value {
+    font-size: 1.35em;
+    font-weight: 700;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    line-height: 1.25;
+}
+
+.st-acp-kpi-value.is-accent {
+    color: #2dd4bf;
+}
+
+.st-acp-kpi-sub {
+    font-size: 0.78em;
+    opacity: 0.72;
+    margin-top: 4px;
+}
+
+.st-acp-section-box {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(0, 0, 0, 0.18);
+}
+
+.st-acp-comp-bar {
+    display: flex;
+    height: 10px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: rgba(255, 255, 255, 0.08);
+    margin: 6px 0 8px;
+}
+
+.st-acp-comp-empty {
+    width: 100%;
+    height: 100%;
+}
+
+.st-acp-comp-seg.is-cached {
+    background: #10b981;
+}
+
+.st-acp-comp-seg.is-input {
+    background: #38bdf8;
+}
+
+.st-acp-comp-seg.is-output {
+    background: #a855f7;
+}
+
+.st-acp-comp-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-size: 0.8em;
+    opacity: 0.86;
+}
+
+.st-acp-dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    margin-right: 5px;
+}
+
+.st-acp-dot.is-cached { background: #10b981; }
+.st-acp-dot.is-input { background: #38bdf8; }
+.st-acp-dot.is-output { background: #a855f7; }
+
+.st-acp-quota-item {
+    margin-top: 5px;
+}
+
+.st-acp-progress-track {
+    height: 5px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.1);
+    overflow: hidden;
+    margin-top: 3px;
+}
+
+.st-acp-progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #14b8a6, #38bdf8);
+}
+
+.st-acp-progress-fill.is-mid {
+    background: #f59e0b;
+}
+
+.st-acp-progress-fill.is-low {
+    background: #ef4444;
+}
+
+.st-acp-rank-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 10px;
+    margin-top: 12px;
+}
+
+.st-acp-table-wrap {
+    max-height: 56vh;
+    overflow: auto;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 10px;
+    background: rgba(0, 0, 0, 0.2);
+}
+
+.st-acp-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.82em;
+}
+
+.st-acp-table th,
+.st-acp-table td {
+    padding: 6px 8px;
+    text-align: left;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    vertical-align: middle;
+}
+
+.st-acp-table th {
+    font-weight: 600;
+    opacity: 0.75;
+    font-size: 0.9em;
+    background: rgba(15, 23, 42, 0.65);
+    position: sticky;
+    top: 0;
+}
+
+.st-acp-table tr:last-child td {
+    border-bottom: none;
+}
+
+.st-acp-mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    white-space: nowrap;
+}
+
+.st-acp-pct-cell {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    color: #2dd4bf;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.st-acp-cell-main {
+    font-weight: 600;
+    max-width: 200px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.st-acp-cell-sub {
+    opacity: 0.72;
+    font-size: 0.9em;
+}
+
+.st-acp-mini-badge {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 0.86em;
+    font-weight: 600;
+    white-space: nowrap;
+    border: 1px solid transparent;
+}
+
+.st-acp-mini-badge.ok,
+.st-acp-mini-badge.mode-reused {
+    background: rgba(16, 185, 129, 0.16);
+    color: #34d399;
+    border-color: rgba(16, 185, 129, 0.35);
+}
+
+.st-acp-mini-badge.mode-resumed {
+    background: rgba(56, 189, 248, 0.16);
+    color: #38bdf8;
+    border-color: rgba(56, 189, 248, 0.35);
+}
+
+.st-acp-mini-badge.mode-fresh,
+.st-acp-mini-badge.warn {
+    background: rgba(245, 158, 11, 0.16);
+    color: #fbbf24;
+    border-color: rgba(245, 158, 11, 0.35);
+}
+
+.st-acp-mini-badge.err {
+    background: rgba(239, 68, 68, 0.16);
+    color: #f87171;
+    border-color: rgba(239, 68, 68, 0.35);
+}
+
+.st-acp-empty-hint {
+    text-align: center;
+    opacity: 0.65;
+    font-size: 0.84em;
+    padding: 12px 6px;
+}

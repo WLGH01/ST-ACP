@@ -21,6 +21,8 @@ import {
 } from './acp-bridge-core.js';
 
 const MODULE_KEY = 'antigravity_acp';
+const CONSOLE_TAB_STORAGE_KEY = 'st_acp_console_tab';
+const CONSOLE_PERIOD_STORAGE_KEY = 'st_acp_usage_period';
 const DEFAULT_SETTINGS = Object.freeze({
     allowQuietTasks: false,
     defaultReasoningEffort: '',
@@ -33,10 +35,29 @@ const DEFAULT_SETTINGS = Object.freeze({
     rolloverSummaryPrompt: ''
 });
 
+const readStoredPref = (key, allowed, fallback) => {
+    try {
+        const val = window.localStorage?.getItem(key);
+        return allowed.includes(val) ? val : fallback;
+    } catch {
+        return fallback;
+    }
+};
+
+const writeStoredPref = (key, val) => {
+    try { window.localStorage?.setItem(key, val); } catch { }
+};
+
 const state = {
     loading: false,
     authBusy: false,
     rolloverBusy: false,
+    consoleOpen: false,
+    consoleTab: readStoredPref(CONSOLE_TAB_STORAGE_KEY, ['usage', 'details', 'settings'], 'usage'),
+    usagePeriod: readStoredPref(CONSOLE_PERIOD_STORAGE_KEY, ['today', '7d', '30d', 'all'], 'today'),
+    usageLoading: false,
+    usageError: '',
+    usageDashboard: null,
     status: 'unknown',
     installed: false,
     authenticated: false,
@@ -165,6 +186,21 @@ const getCurrentConversationKey = () => {
     return `char::${ctx.characterId ?? 'none'}::${chatId}`;
 };
 
+const getCurrentChatLabel = () => {
+    const ctx = getContextSafe();
+    if (!ctx) return '';
+    if (ctx.groupId && Array.isArray(ctx.groups)) {
+        const g = ctx.groups.find(item => String(item?.id || '') === String(ctx.groupId));
+        if (g?.name) return String(g.name).trim();
+    }
+    return String(ctx.name2 || '').trim();
+};
+
+const getCurrentAssistantName = () => {
+    const ctx = getContextSafe();
+    return String(ctx?.name2 || '').trim();
+};
+
 const notify = (type, message) => {
     const toast = window.toastr;
     if (toast && typeof toast[type] === 'function') {
@@ -184,6 +220,8 @@ if (!window.__ST_ACP_FETCH_PATCHED__) {
         getHeaders: getStHeaders,
         getSettings: getExtSettings,
         getConversationKey: getCurrentConversationKey,
+        getChatLabel: getCurrentChatLabel,
+        getAssistantName: getCurrentAssistantName,
         getRolloverSummary: getActiveRolloverSummary,
         onSessionEvent: (info) => {
             state.lastSessionId = String(info?.sessionId || '');
@@ -201,6 +239,9 @@ if (!window.__ST_ACP_FETCH_PATCHED__) {
                     hitRatePct: Math.round((cachedTokens / promptTokens) * 1000) / 10
                 };
                 renderAllPanels();
+            }
+            if (state.consoleOpen) {
+                void refreshUsageDashboard({ silent: true });
             }
         },
         onContextUsage: (ctxUsage) => {
@@ -440,6 +481,9 @@ const resetCurrentSession = async () => {
         });
         state.lastSessionId = '';
         state.lastSessionReused = false;
+        state.lastUsage = null;
+        state.lastContextUsage = null;
+        state.lastChunkCount = 0;
         notify('success', '已重置当前对话的 ACP 会话，下一轮将同步完整上下文');
         renderAllPanels();
     } catch (error) {
@@ -516,6 +560,9 @@ const applyRolloverAndResetSession = async ({ summarizeIndices = [], newSummary 
 
     state.lastSessionId = '';
     state.lastSessionReused = false;
+    state.lastUsage = null;
+    state.lastContextUsage = null;
+    state.lastChunkCount = 0;
     return { hiddenNow };
 };
 
@@ -705,6 +752,10 @@ const maybeAutoRolloverBeforeGeneration = async (type, dryRun) => {
 };
 
 const isCurrentlyUsingAcp = () => {
+    const mainApi = document.getElementById('main_api');
+    if (mainApi && mainApi.value && mainApi.value !== 'openai') return false;
+    const source = document.getElementById('chat_completion_source');
+    if (source && source.value && source.value !== 'custom') return false;
     const urlInput = document.getElementById('custom_api_url_text');
     return Boolean(urlInput && isAcpSentinelUrl(urlInput.value));
 };
@@ -716,9 +767,31 @@ const escapeHtml = (str) => String(str ?? '')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 
-const renderControlCardHtml = (scope) => {
-    const settings = getExtSettings();
-    const badgeClass = state.authenticated ? 'ready' : (state.status === 'unauthenticated' ? 'warn' : (state.status === 'error' || state.status === 'binary_missing' ? 'error' : 'warn'));
+const formatCompactTokens = (raw) => {
+    const n = Number(raw) || 0;
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}M`;
+    if (n >= 1000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+    return String(Math.round(n));
+};
+
+const formatDurationMs = (raw) => {
+    const ms = Number(raw) || 0;
+    if (ms >= 1000) return `${(ms / 1000).toFixed(1).replace(/\.0$/, '')}s`;
+    return `${Math.round(ms)}ms`;
+};
+
+const formatTimeShort = (ts) => {
+    const n = Number(ts) || 0;
+    if (!n) return '-';
+    const d = new Date(n);
+    const pad = (v) => String(v).padStart(2, '0');
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+};
+
+const getStatusBadgeInfo = () => {
+    const badgeClass = state.authenticated
+        ? 'ready'
+        : (state.status === 'unauthenticated' ? 'warn' : (state.status === 'error' || state.status === 'binary_missing' ? 'error' : 'warn'));
     const badgeText = state.authenticated
         ? `已就绪 · ${state.modelsCount} 模型`
         : (state.status === 'unauthenticated'
@@ -726,66 +799,102 @@ const renderControlCardHtml = (scope) => {
             : (state.status === 'binary_missing'
                 ? '未安装 agy'
                 : (state.loading ? '检测中...' : '待检测')));
+    return { badgeClass, badgeText };
+};
 
-    const authOptionsHtml = state.authMethods.length
-        ? state.authMethods.map(m => `<option value="${escapeHtml(m.id)}" ${m.id === state.selectedAuthMethod ? 'selected' : ''}>${escapeHtml(getAuthMethodLabel(m))}</option>`).join('')
-        : '<option value="oauth-personal">使用 Google 个人账号登录</option>';
+const buildMetaParts = () => {
+    const parts = [];
+    if (state.runtimeName) parts.push(`<code>${escapeHtml(state.runtimeName)} ${escapeHtml(state.runtimeVersion)}</code>`);
+    if (state.lastSessionId) parts.push(`会话 <code>${escapeHtml(state.lastSessionId.slice(0, 10))}</code> · ${state.lastSessionReused ? '已复用' : '新会话'}`);
+    if (state.lastUsage) parts.push(`命中率 <b>${escapeHtml(state.lastUsage.hitRatePct)}%</b>`);
+    if (state.lastContextUsage?.size > 0) parts.push(`上下文 ${escapeHtml(formatCompactTokens(state.lastContextUsage.used))}/${escapeHtml(formatCompactTokens(state.lastContextUsage.size))}`);
+    if (state.lastChunkCount > 1) parts.push(`分片 ${escapeHtml(state.lastChunkCount)} 段`);
+    return parts;
+};
 
-    const quotaHtml = (Array.isArray(state.quota) && state.quota.length)
-        ? `
-            <div class="st-acp-quota-grid">
-                ${state.quota.map(group => `
-                    <div class="st-acp-quota-card">
-                        <div class="st-acp-quota-title">${escapeHtml(group.name)}</div>
-                        ${(group.buckets || []).map(b => `
-                            <div class="st-acp-quota-row">
-                                <span>${escapeHtml(b.window === 'weekly' ? '每周剩余' : (b.window === '5h' ? '5 小时剩余' : b.name))}</span>
-                                <span class="st-acp-quota-pct">${Math.round((Number(b.remainingFraction) || 0) * 100)}%</span>
+const renderLoginBoxHtml = () => (state.pendingAuthUrl
+    ? `
+        <div class="st-acp-login-box">
+            <div><b>Google 官方授权码登录（Unraid / Docker 无浏览器）</b></div>
+            <div class="st-acp-meta" style="margin:0;">${escapeHtml(state.pendingAuthMessage)}</div>
+            <div class="st-acp-actions">
+                <a class="menu_button" href="${escapeHtml(state.pendingAuthUrl)}" target="_blank" rel="noopener noreferrer">
+                    <i class="fa-solid fa-up-right-from-square"></i> 步骤 1：打开 Google 官方授权页
+                </a>
+                <div class="menu_button" data-acp-action="copy-url">复制链接</div>
+                <div class="menu_button" data-acp-action="cancel-login">取消</div>
+            </div>
+            <div class="st-acp-code-row">
+                <input type="text" class="text_pole" data-acp-input="code" placeholder="步骤 2：粘贴授权码或完整回调 URL 后点击提交">
+                <div class="menu_button" data-acp-action="submit-code">提交完成授权</div>
+            </div>
+        </div>
+    `
+    : '');
+
+const refreshUsageDashboard = async ({ silent = false } = {}) => {
+    state.usageLoading = true;
+    if (!silent) state.usageError = '';
+    if (state.consoleOpen) renderConsoleModal({ force: true });
+    try {
+        const res = await apiRequest(`/usage?period=${encodeURIComponent(state.usagePeriod)}&limit=60`);
+        state.usageDashboard = res;
+        state.usageError = '';
+        return res;
+    } catch (error) {
+        state.usageError = error?.message || '读取 ACP 用量账本失败';
+        if (!silent) notify('error', state.usageError);
+        return null;
+    } finally {
+        state.usageLoading = false;
+        if (state.consoleOpen) renderConsoleModal({ force: false });
+    }
+};
+
+const clearUsageDashboard = async () => {
+    if (!window.confirm('确定清空当前账号在本地记录的所有 ACP 调用明细与统计数据吗？')) return;
+    try {
+        await apiRequest('/usage/clear', { method: 'POST', body: {} });
+        notify('success', '已清空本地用量明细');
+        await refreshUsageDashboard({ silent: true });
+    } catch (error) {
+        notify('error', error?.message || '清空明细失败');
+    }
+};
+
+const renderQuotaGridHtml = () => {
+    if (!Array.isArray(state.quota) || !state.quota.length) {
+        return `<div class="st-acp-empty-hint">暂无官方配额快照，可点击右上角「刷新额度」拉取（60 秒缓存）。</div>`;
+    }
+    return `
+        <div class="st-acp-quota-grid">
+            ${state.quota.map(group => `
+                <div class="st-acp-quota-card">
+                    <div class="st-acp-quota-title">${escapeHtml(group.name)}</div>
+                    ${(group.buckets || []).map((b) => {
+                        const pct = Math.max(0, Math.min(100, Math.round((Number(b.remainingFraction) || 0) * 100)));
+                        const barCls = pct <= 15 ? 'is-low' : (pct <= 40 ? 'is-mid' : '');
+                        return `
+                            <div class="st-acp-quota-item">
+                                <div class="st-acp-quota-row">
+                                    <span>${escapeHtml(b.window === 'weekly' ? '每周剩余' : (b.window === '5h' ? '5 小时剩余' : b.name))}</span>
+                                    <span class="st-acp-quota-pct">${pct}%</span>
+                                </div>
+                                <div class="st-acp-progress-track"><div class="st-acp-progress-fill ${barCls}" style="width:${pct}%"></div></div>
                             </div>
-                        `).join('')}
-                    </div>
-                `).join('')}
-            </div>
-        `
-        : '';
-
-    const loginBoxHtml = state.pendingAuthUrl
-        ? `
-            <div class="st-acp-login-box">
-                <div><b>Google 官方授权码登录（Unraid / Docker 无浏览器）</b></div>
-                <div class="st-acp-meta" style="margin:0;">${escapeHtml(state.pendingAuthMessage)}</div>
-                <div class="st-acp-actions">
-                    <a class="menu_button" href="${escapeHtml(state.pendingAuthUrl)}" target="_blank" rel="noopener noreferrer">
-                        <i class="fa-solid fa-up-right-from-square"></i> 步骤 1：打开 Google 官方授权页
-                    </a>
-                    <div class="menu_button" data-acp-action="copy-url">复制链接</div>
-                    <div class="menu_button" data-acp-action="cancel-login">取消</div>
+                        `;
+                    }).join('')}
                 </div>
-                <div class="st-acp-code-row">
-                    <input type="text" class="text_pole" data-acp-input="code" placeholder="步骤 2：粘贴授权码或完整回调 URL 后点击提交">
-                    <div class="menu_button" data-acp-action="submit-code">提交完成授权</div>
-                </div>
-            </div>
-        `
-        : '';
+            `).join('')}
+        </div>
+    `;
+};
 
-    const formatCompactTokens = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(n));
-    const metaParts = [];
-    if (state.runtimeName) metaParts.push(`<code>${escapeHtml(state.runtimeName)} ${escapeHtml(state.runtimeVersion)}</code>`);
-    if (state.lastSessionId) metaParts.push(`会话 <code>${escapeHtml(state.lastSessionId.slice(0, 10))}</code> · ${state.lastSessionReused ? '已复用' : '新会话'}`);
-    if (state.lastUsage) metaParts.push(`命中率 <b>${escapeHtml(state.lastUsage.hitRatePct)}%</b>`);
-    if (state.lastContextUsage?.size > 0) metaParts.push(`上下文 ${escapeHtml(formatCompactTokens(state.lastContextUsage.used))}/${escapeHtml(formatCompactTokens(state.lastContextUsage.size))}`);
-    if (state.lastChunkCount > 1) metaParts.push(`分片 ${escapeHtml(state.lastChunkCount)} 段`);
-
-    const ctx = getContextSafe();
-    const visibleFloors = Array.isArray(ctx?.chat) ? ctx.chat.filter(m => m && !m.is_system).length : 0;
-    const rollover = getChatRolloverState();
-    const rolloverSummaryStatus = rollover.summary
-        ? `已归档 ${rollover.summarizedFloors} · 待归档 ${visibleFloors} 楼`
-        : `待归档 ${visibleFloors} 楼`;
-    const dedupStatusText = state.lastUsage
-        ? `命中率 ${escapeHtml(state.lastUsage.hitRatePct)}%`
-        : (settings.trailingDedupMode === 'off' ? '未开启' : (settings.trailingDedupMode === 'balanced' ? '均衡保活' : '极限缓存'));
+const renderControlCardHtml = (scope) => {
+    const { badgeClass, badgeText } = getStatusBadgeInfo();
+    const metaParts = buildMetaParts();
+    const loginBoxHtml = renderLoginBoxHtml();
+    const activeAcp = isCurrentlyUsingAcp();
 
     return `
         <div class="st-acp-card" data-acp-scope="${escapeHtml(scope)}">
@@ -796,76 +905,388 @@ const renderControlCardHtml = (scope) => {
                     ${state.tierName ? `<span class="st-acp-badge tier">${escapeHtml(state.tierName)}</span>` : ''}
                 </div>
                 <div class="st-acp-actions" style="margin:0;">
-                    ${scope === 'ext' ? `<div class="menu_button" data-acp-action="switch-acp" title="切换到 Chat Completion → Custom 并填入 ACP 接入点"><i class="fa-solid fa-bolt"></i> 一键启用</div>` : ''}
-                    <div class="menu_button" data-acp-action="refresh" title="刷新连接状态与剩余额度（额度缓存 60 秒）"><i class="fa-solid fa-rotate"></i> 刷新额度</div>
-                    <div class="menu_button" data-acp-action="reset-session" title="清空当前对话缓存的 ACP 会话"><i class="fa-solid fa-broom"></i> 重置会话</div>
+                    <div class="menu_button st-acp-btn-primary" data-acp-action="open-console" title="打开 ACP 用量、缓存、调用明细与全部设置控制台">
+                        <i class="fa-solid fa-sliders"></i> 打开控制台
+                    </div>
+                    ${scope === 'ext' && !activeAcp ? `<div class="menu_button" data-acp-action="switch-acp" title="切换到 Chat Completion → Custom 并填入 ACP 接入点"><i class="fa-solid fa-bolt"></i> 一键启用</div>` : ''}
+                    ${!state.authenticated ? `<div class="menu_button" data-acp-action="login-code"><i class="fa-solid fa-key"></i> 授权码登录</div>` : ''}
+                    <div class="menu_button" data-acp-action="refresh" title="刷新连接状态与模型列表"><i class="fa-solid fa-rotate"></i> 刷新</div>
                 </div>
             </div>
             ${metaParts.length ? `<div class="st-acp-meta">${metaParts.join(' · ')}</div>` : ''}
             ${state.error ? `<div class="st-acp-error-box">${escapeHtml(state.error)}</div>` : ''}
-            ${quotaHtml}
+            ${loginBoxHtml}
+        </div>
+    `;
+};
+
+const renderConsolePeriodBarHtml = (extraButtonsHtml = '') => {
+    const periods = [
+        { id: 'today', label: '今日' },
+        { id: '7d', label: '近 7 天' },
+        { id: '30d', label: '近 30 天' },
+        { id: 'all', label: '全部' }
+    ];
+    return `
+        <div class="st-acp-console-toolbar">
+            <div class="st-acp-period-seg">
+                ${periods.map(p => `<button type="button" class="st-acp-seg-btn ${state.usagePeriod === p.id ? 'is-active' : ''}" data-acp-period="${p.id}">${p.label}</button>`).join('')}
+            </div>
+            <div class="st-acp-actions" style="margin:0;">
+                <div class="menu_button ${state.usageLoading ? 'disabled' : ''}" data-acp-action="refresh-usage">
+                    <i class="fa-solid fa-rotate ${state.usageLoading ? 'fa-spin' : ''}"></i> 刷新统计
+                </div>
+                ${extraButtonsHtml}
+            </div>
+        </div>
+    `;
+};
+
+const renderConsoleUsageTabHtml = () => {
+    const dash = state.usageDashboard;
+    const s = dash?.summary || {
+        calls: 0, okCalls: 0, errorCalls: 0, cancelledCalls: 0,
+        reusedCalls: 0, resumedCalls: 0, freshCalls: 0, chunkedCalls: 0,
+        inputTokens: 0, cachedTokens: 0, outputTokens: 0, thoughtTokens: 0, totalTokens: 0,
+        cacheHitRatePct: 0, sessionReuseRatePct: 0, avgDurationMs: 0
+    };
+    const byModel = Array.isArray(dash?.byModel) ? dash.byModel : [];
+    const byChat = Array.isArray(dash?.byChat) ? dash.byChat : [];
+
+    const totalBar = s.cachedTokens + s.inputTokens + s.outputTokens;
+    const pctCached = totalBar > 0 ? Math.round((s.cachedTokens / totalBar) * 1000) / 10 : 0;
+    const pctInput = totalBar > 0 ? Math.round((s.inputTokens / totalBar) * 1000) / 10 : 0;
+    const pctOutput = totalBar > 0 ? Math.max(0, Math.round((100 - pctCached - pctInput) * 10) / 10) : 0;
+
+    const ctxUsed = state.lastContextUsage?.used || 0;
+    const ctxSize = state.lastContextUsage?.size || 0;
+    const ctxText = ctxSize > 0
+        ? `${formatCompactTokens(ctxUsed)} / ${formatCompactTokens(ctxSize)}`
+        : '待对话后上报';
+    const ctxSub = ctxSize > 0
+        ? `占用 ${Math.round((ctxUsed / ctxSize) * 1000) / 10}%`
+        : (state.lastChunkCount > 1 ? `上次分片 ${state.lastChunkCount} 段` : '实时窗口占用');
+
+    return `
+        ${renderConsolePeriodBarHtml(`
+            <div class="menu_button" data-acp-action="refresh"><i class="fa-solid fa-gauge"></i> 刷新额度</div>
+        `)}
+        ${state.usageError ? `<div class="st-acp-error-box">${escapeHtml(state.usageError)}</div>` : ''}
+        <div class="st-acp-kpi-grid">
+            <div class="st-acp-kpi-card">
+                <div class="st-acp-kpi-label">前缀缓存命中率</div>
+                <div class="st-acp-kpi-value is-accent">${escapeHtml(s.cacheHitRatePct)}%</div>
+                <div class="st-acp-kpi-sub">已省 ${escapeHtml(formatCompactTokens(s.cachedTokens))} · 新输入 ${escapeHtml(formatCompactTokens(s.inputTokens))}</div>
+            </div>
+            <div class="st-acp-kpi-card">
+                <div class="st-acp-kpi-label">总 Token 消耗</div>
+                <div class="st-acp-kpi-value">${escapeHtml(formatCompactTokens(s.totalTokens))}</div>
+                <div class="st-acp-kpi-sub">输出 ${escapeHtml(formatCompactTokens(s.outputTokens))} · 思考 ${escapeHtml(formatCompactTokens(s.thoughtTokens))}</div>
+            </div>
+            <div class="st-acp-kpi-card">
+                <div class="st-acp-kpi-label">调用与会话复用</div>
+                <div class="st-acp-kpi-value">${escapeHtml(s.calls)} 次</div>
+                <div class="st-acp-kpi-sub">复用率 ${escapeHtml(s.sessionReuseRatePct)}% · 均耗时 ${escapeHtml(formatDurationMs(s.avgDurationMs))}</div>
+            </div>
+            <div class="st-acp-kpi-card">
+                <div class="st-acp-kpi-label">当前上下文窗口</div>
+                <div class="st-acp-kpi-value">${escapeHtml(ctxText)}</div>
+                <div class="st-acp-kpi-sub">${escapeHtml(ctxSub)}</div>
+            </div>
+        </div>
+
+        <div class="st-acp-section-box">
+            <div class="st-acp-rollover-head">
+                <b>Token 构成分布</b>
+                <span class="st-acp-muted-tag">累计记录 ${escapeHtml(dash?.totalStored || 0)} 条</span>
+            </div>
+            <div class="st-acp-comp-bar">
+                ${totalBar > 0 ? `
+                    <div class="st-acp-comp-seg is-cached" style="width:${pctCached}%" title="缓存读取 ${pctCached}%"></div>
+                    <div class="st-acp-comp-seg is-input" style="width:${pctInput}%" title="新输入 ${pctInput}%"></div>
+                    <div class="st-acp-comp-seg is-output" style="width:${pctOutput}%" title="输出 ${pctOutput}%"></div>
+                ` : '<div class="st-acp-comp-empty"></div>'}
+            </div>
+            <div class="st-acp-comp-legend">
+                <span><i class="st-acp-dot is-cached"></i>缓存读取 ${escapeHtml(formatCompactTokens(s.cachedTokens))} (${pctCached}%)</span>
+                <span><i class="st-acp-dot is-input"></i>新输入 ${escapeHtml(formatCompactTokens(s.inputTokens))} (${pctInput}%)</span>
+                <span><i class="st-acp-dot is-output"></i>输出 ${escapeHtml(formatCompactTokens(s.outputTokens))} (${pctOutput}%)</span>
+                <span>会话：复用 ${s.reusedCalls} · 恢复 ${s.resumedCalls} · 新建 ${s.freshCalls}${s.chunkedCalls ? ` · 分片 ${s.chunkedCalls}` : ''}</span>
+            </div>
+        </div>
+
+        <div class="st-acp-section-box">
+            <div class="st-acp-rollover-head">
+                <b>官方配额剩余</b>
+                <span class="st-acp-muted-tag">${state.quotaCachedAt ? `更新于 ${formatTimeShort(state.quotaCachedAt)}` : '按需查询（60 秒缓存）'}</span>
+            </div>
+            ${renderQuotaGridHtml()}
+        </div>
+
+        <div class="st-acp-rank-grid">
+            <div class="st-acp-section-box" style="margin-top:0;">
+                <div class="st-acp-rollover-head"><b>按模型统计</b></div>
+                ${byModel.length ? `
+                    <table class="st-acp-table">
+                        <thead><tr><th>模型</th><th>次数</th><th>总量</th><th>命中率</th></tr></thead>
+                        <tbody>
+                            ${byModel.map(m => `
+                                <tr>
+                                    <td title="${escapeHtml(m.modelId)}"><code>${escapeHtml(m.modelId)}</code></td>
+                                    <td>${m.calls}</td>
+                                    <td>${escapeHtml(formatCompactTokens(m.totalTokens))}</td>
+                                    <td class="st-acp-pct-cell">${m.cacheHitRatePct}%</td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                ` : '<div class="st-acp-empty-hint">该时间段暂无模型调用记录</div>'}
+            </div>
+            <div class="st-acp-section-box" style="margin-top:0;">
+                <div class="st-acp-rollover-head"><b>按对话统计</b></div>
+                ${byChat.length ? `
+                    <table class="st-acp-table">
+                        <thead><tr><th>对话</th><th>次数</th><th>总量</th><th>命中率</th></tr></thead>
+                        <tbody>
+                            ${byChat.map(c => `
+                                <tr>
+                                    <td title="${escapeHtml(c.chatLabel)}">${escapeHtml(c.chatLabel)}</td>
+                                    <td>${c.calls}</td>
+                                    <td>${escapeHtml(formatCompactTokens(c.totalTokens))}</td>
+                                    <td class="st-acp-pct-cell">${c.cacheHitRatePct}%</td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                ` : '<div class="st-acp-empty-hint">该时间段暂无对话记录</div>'}
+            </div>
+        </div>
+    `;
+};
+
+const renderConsoleDetailsTabHtml = () => {
+    const dash = state.usageDashboard;
+    const recent = Array.isArray(dash?.recent) ? dash.recent : [];
+    const modeLabel = (r) => {
+        const base = r.sessionMode === 'resumed' ? '恢复' : (r.sessionMode === 'reused' ? '复用' : '新会话');
+        return r.chunkCount > 1 ? `${base} · ${r.chunkCount}片` : base;
+    };
+    const statusBadge = (r) => {
+        if (r.status === 'ok') return '<span class="st-acp-mini-badge ok">成功</span>';
+        if (r.status === 'cancelled') return '<span class="st-acp-mini-badge warn">取消</span>';
+        return `<span class="st-acp-mini-badge err" title="${escapeHtml(r.errorCode || 'error')}">失败</span>`;
+    };
+
+    return `
+        ${renderConsolePeriodBarHtml(`
+            <div class="menu_button" data-acp-action="clear-usage"><i class="fa-solid fa-trash-can"></i> 清空明细</div>
+        `)}
+        ${state.usageError ? `<div class="st-acp-error-box">${escapeHtml(state.usageError)}</div>` : ''}
+        <div class="st-acp-table-wrap">
+            ${recent.length ? `
+                <table class="st-acp-table is-details">
+                    <thead>
+                        <tr>
+                            <th>时间</th>
+                            <th>对话 / 模型</th>
+                            <th>会话</th>
+                            <th>输入 / 缓存 / 输出</th>
+                            <th>命中率</th>
+                            <th>耗时</th>
+                            <th>状态</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        ${recent.map(r => `
+                            <tr>
+                                <td class="st-acp-mono">${escapeHtml(formatTimeShort(r.ts))}</td>
+                                <td>
+                                    <div class="st-acp-cell-main">${escapeHtml(r.chatLabel)}</div>
+                                    <div class="st-acp-cell-sub"><code>${escapeHtml(r.modelId)}</code></div>
+                                </td>
+                                <td><span class="st-acp-mini-badge mode-${escapeHtml(r.sessionMode)}">${escapeHtml(modeLabel(r))}</span></td>
+                                <td class="st-acp-mono">${escapeHtml(formatCompactTokens(r.inputTokens))} / <b class="st-acp-pct-cell">${escapeHtml(formatCompactTokens(r.cachedTokens))}</b> / ${escapeHtml(formatCompactTokens(r.outputTokens))}</td>
+                                <td class="st-acp-pct-cell">${r.cacheHitRatePct}%</td>
+                                <td class="st-acp-mono">${escapeHtml(formatDurationMs(r.durationMs))}</td>
+                                <td>${statusBadge(r)}</td>
+                            </tr>
+                        `).join('')}
+                    </tbody>
+                </table>
+            ` : '<div class="st-acp-empty-hint" style="padding:24px 0;">当前时间范围暂无调用明细。开始一段 ACP 对话后这里会自动记录每次请求的缓存与 Token 消耗。</div>'}
+        </div>
+    `;
+};
+
+const renderConsoleSettingsTabHtml = () => {
+    const settings = getExtSettings();
+    const ctx = getContextSafe();
+    const visibleFloors = Array.isArray(ctx?.chat) ? ctx.chat.filter(m => m && !m.is_system).length : 0;
+    const rollover = getChatRolloverState();
+    const rolloverSummaryStatus = rollover.summary
+        ? `已归档 ${rollover.summarizedFloors} · 待归档 ${visibleFloors} 楼`
+        : `待归档 ${visibleFloors} 楼`;
+    const dedupStatusText = state.lastUsage
+        ? `命中率 ${escapeHtml(state.lastUsage.hitRatePct)}%`
+        : (settings.trailingDedupMode === 'off' ? '未开启' : (settings.trailingDedupMode === 'balanced' ? '均衡保活' : '极限缓存'));
+
+    const authOptionsHtml = state.authMethods.length
+        ? state.authMethods.map(m => `<option value="${escapeHtml(m.id)}" ${m.id === state.selectedAuthMethod ? 'selected' : ''}>${escapeHtml(getAuthMethodLabel(m))}</option>`).join('')
+        : '<option value="oauth-personal">使用 Google 个人账号登录</option>';
+
+    return `
+        <div class="st-acp-section-box" style="margin-top:0;">
+            <div class="st-acp-rollover-head">
+                <b>账号授权与会话管理</b>
+                <div class="st-acp-actions" style="margin:0;">
+                    ${!isCurrentlyUsingAcp() ? `<div class="menu_button" data-acp-action="switch-acp"><i class="fa-solid fa-bolt"></i> 一键启用 ACP</div>` : ''}
+                    <div class="menu_button" data-acp-action="refresh"><i class="fa-solid fa-rotate"></i> 刷新状态与额度</div>
+                    <div class="menu_button" data-acp-action="reset-session"><i class="fa-solid fa-broom"></i> 重置当前会话</div>
+                </div>
+            </div>
+            ${state.error ? `<div class="st-acp-error-box">${escapeHtml(state.error)}</div>` : ''}
             <div class="st-acp-actions">
                 <select class="text_pole" data-acp-select="auth-method">${authOptionsHtml}</select>
                 <div class="menu_button" data-acp-action="login-code"><i class="fa-solid fa-key"></i> ${state.authenticated ? '重新授权' : '授权码登录'}</div>
                 <div class="menu_button" data-acp-action="login-auto">${state.authenticated ? '验证授权' : '直接登录'}</div>
                 ${state.authenticated ? `<div class="menu_button" data-acp-action="logout"><i class="fa-solid fa-right-from-bracket"></i> 退出</div>` : ''}
             </div>
-            ${loginBoxHtml}
-            <label class="st-acp-toggle-row" title="开启后将拦截 AutoSummarizer 等后台 quiet 请求，仅允许主对话走 ACP">
-                <span class="st-acp-toggle-label"><b>仅主对话走 ACP</b><span class="st-acp-muted-tag">拦截后台任务</span></span>
-                <span class="st-acp-switch-wrap">
-                    <input type="checkbox" class="st-acp-switch-input" data-acp-check="block-quiet" ${settings.allowQuietTasks ? '' : 'checked'}>
+            ${renderLoginBoxHtml()}
+        </div>
+
+        <label class="st-acp-toggle-row" title="开启后将拦截 AutoSummarizer 等后台 quiet 请求，仅允许主对话走 ACP">
+            <span class="st-acp-toggle-label"><b>仅主对话走 ACP</b><span class="st-acp-muted-tag">拦截自动总结等后台 quiet 任务，避免风控</span></span>
+            <span class="st-acp-switch-wrap">
+                <input type="checkbox" class="st-acp-switch-input" data-acp-check="block-quiet" ${settings.allowQuietTasks ? '' : 'checked'}>
+                <span class="st-acp-switch"></span>
+            </span>
+        </label>
+
+        <div class="st-acp-rollover-box">
+            <div class="st-acp-rollover-head">
+                <b>尾注去重</b>
+                <span class="st-acp-rollover-stat">${dedupStatusText}</span>
+            </div>
+            <div class="st-acp-seg">
+                <button type="button" class="st-acp-seg-btn ${settings.trailingDedupMode === 'off' ? 'is-active' : ''}" data-acp-dedup-mode="off" title="每轮全发静态尾注，最稳过审">关闭</button>
+                <button type="button" class="st-acp-seg-btn ${settings.trailingDedupMode === 'balanced' ? 'is-active' : ''}" data-acp-dedup-mode="balanced" title="跳过长规则，保留短格式与破限锚点">均衡 · 推荐</button>
+                <button type="button" class="st-acp-seg-btn ${settings.trailingDedupMode === 'full' ? 'is-active' : ''}" data-acp-dedup-mode="full" title="仅发动态项，最高缓存命中率">极限</button>
+            </div>
+            ${settings.trailingDedupMode !== 'off' ? `
+                <div class="st-acp-inline-input">
+                    <span title="0 表示本会话不定期重申">每几轮重申完整尾注（0=不重申）</span>
+                    <input type="number" min="0" max="50" step="1" class="text_pole" data-acp-input="trailing-refresh-interval" value="${escapeHtml(settings.trailingRefreshInterval)}">
+                </div>
+            ` : ''}
+        </div>
+
+        <div class="st-acp-rollover-box">
+            <div class="st-acp-rollover-head">
+                <b>长会话总结</b>
+                <span class="st-acp-rollover-stat">${escapeHtml(rolloverSummaryStatus)}</span>
+            </div>
+            <div class="st-acp-rollover-top">
+                <div class="st-acp-actions" style="margin:0;">
+                    <div class="menu_button ${state.rolloverBusy ? 'disabled' : ''}" data-acp-action="manual-rollover">
+                        <i class="fa-solid fa-file-pen"></i> ${state.rolloverBusy ? '总结中...' : '立即总结'}
+                    </div>
+                    <div class="menu_button" data-acp-action="edit-summary">
+                        <i class="fa-solid fa-scroll"></i> 前情总结
+                    </div>
+                </div>
+                <label class="st-acp-switch-wrap is-inline" title="满设定楼层后自动静默总结并开启新 ACP 会话（界面仍保留完整聊天记录）">
+                    <span><b>自动总结</b></span>
+                    <input type="checkbox" class="st-acp-switch-input" data-acp-check="auto-rollover" ${settings.autoRolloverEnabled ? 'checked' : ''}>
                     <span class="st-acp-switch"></span>
-                </span>
-            </label>
-            <div class="st-acp-rollover-box">
-                <div class="st-acp-rollover-head">
-                    <b>尾注去重</b>
-                    <span class="st-acp-rollover-stat">${dedupStatusText}</span>
-                </div>
-                <div class="st-acp-seg">
-                    <button type="button" class="st-acp-seg-btn ${settings.trailingDedupMode === 'off' ? 'is-active' : ''}" data-acp-dedup-mode="off" title="每轮全发静态尾注，最稳过审">关闭</button>
-                    <button type="button" class="st-acp-seg-btn ${settings.trailingDedupMode === 'balanced' ? 'is-active' : ''}" data-acp-dedup-mode="balanced" title="跳过长规则，保留短格式与破限锚点">均衡 · 推荐</button>
-                    <button type="button" class="st-acp-seg-btn ${settings.trailingDedupMode === 'full' ? 'is-active' : ''}" data-acp-dedup-mode="full" title="仅发动态项，最高缓存命中率">极限</button>
-                </div>
-                ${settings.trailingDedupMode !== 'off' ? `
-                    <div class="st-acp-inline-input">
-                        <span title="0 表示本会话不定期重申">每几轮重申完整尾注（0=不重申）</span>
-                        <input type="number" min="0" max="50" step="1" class="text_pole" data-acp-input="trailing-refresh-interval" value="${escapeHtml(settings.trailingRefreshInterval)}">
-                    </div>
-                ` : ''}
+                </label>
             </div>
-            <div class="st-acp-rollover-box">
-                <div class="st-acp-rollover-head">
-                    <b>长会话总结</b>
-                    <span class="st-acp-rollover-stat">${escapeHtml(rolloverSummaryStatus)}</span>
-                </div>
-                <div class="st-acp-rollover-top">
-                    <div class="st-acp-actions" style="margin:0;">
-                        <div class="menu_button ${state.rolloverBusy ? 'disabled' : ''}" data-acp-action="manual-rollover">
-                            <i class="fa-solid fa-file-pen"></i> ${state.rolloverBusy ? '总结中...' : '立即总结'}
-                        </div>
-                        <div class="menu_button" data-acp-action="edit-summary">
-                            <i class="fa-solid fa-scroll"></i> 前情总结
-                        </div>
-                    </div>
-                    <label class="st-acp-switch-wrap is-inline" title="满设定楼层后自动静默总结并开启新 ACP 会话（界面仍保留完整聊天记录）">
-                        <span><b>自动总结</b></span>
-                        <input type="checkbox" class="st-acp-switch-input" data-acp-check="auto-rollover" ${settings.autoRolloverEnabled ? 'checked' : ''}>
-                        <span class="st-acp-switch"></span>
-                    </label>
-                </div>
-                <div class="st-acp-rollover-inputs" style="${settings.autoRolloverEnabled ? '' : 'grid-template-columns:1fr;'}">
-                    ${settings.autoRolloverEnabled ? `<label>触发楼数<input type="number" min="4" max="500" step="1" class="text_pole" data-acp-input="rollover-interval" value="${escapeHtml(settings.rolloverFloorInterval)}"></label>` : ''}
-                    <label>保留最近（楼）<input type="number" min="0" max="20" step="1" class="text_pole" data-acp-input="rollover-keep" value="${escapeHtml(settings.rolloverKeepFloors)}"></label>
-                </div>
-                <details class="st-acp-rollover-details">
-                    <summary>自定义总结提示词</summary>
-                    <textarea class="text_pole st-acp-prompt-textarea" data-acp-input="rollover-prompt" placeholder="${escapeHtml(DEFAULT_ROLLOVER_SUMMARY_PROMPT)}">${escapeHtml(settings.rolloverSummaryPrompt)}</textarea>
-                </details>
+            <div class="st-acp-rollover-inputs" style="${settings.autoRolloverEnabled ? '' : 'grid-template-columns:1fr;'}">
+                ${settings.autoRolloverEnabled ? `<label>触发楼数<input type="number" min="4" max="500" step="1" class="text_pole" data-acp-input="rollover-interval" value="${escapeHtml(settings.rolloverFloorInterval)}"></label>` : ''}
+                <label>保留最近（楼）<input type="number" min="0" max="20" step="1" class="text_pole" data-acp-input="rollover-keep" value="${escapeHtml(settings.rolloverKeepFloors)}"></label>
             </div>
+            <details class="st-acp-rollover-details">
+                <summary>自定义总结提示词</summary>
+                <textarea class="text_pole st-acp-prompt-textarea" data-acp-input="rollover-prompt" placeholder="${escapeHtml(DEFAULT_ROLLOVER_SUMMARY_PROMPT)}">${escapeHtml(settings.rolloverSummaryPrompt)}</textarea>
+            </details>
         </div>
     `;
+};
+
+const closeConsoleModal = () => {
+    state.consoleOpen = false;
+    document.getElementById('st_acp_console_modal')?.remove();
+};
+
+const renderConsoleModal = ({ force = false } = {}) => {
+    if (!state.consoleOpen) return;
+    let overlay = document.getElementById('st_acp_console_modal');
+    if (overlay && !force) {
+        const active = document.activeElement;
+        if (active && overlay.contains(active) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName)) {
+            return;
+        }
+    }
+
+    const prevBody = overlay?.querySelector('.st-acp-console-body');
+    const prevScrollTop = prevBody ? prevBody.scrollTop : 0;
+
+    if (!overlay) {
+        overlay = document.createElement('div');
+        overlay.id = 'st_acp_console_modal';
+        overlay.className = 'st-acp-modal-backdrop';
+        overlay.addEventListener('click', (ev) => {
+            if (ev.target === overlay) closeConsoleModal();
+        });
+        document.body.appendChild(overlay);
+    }
+
+    const { badgeClass, badgeText } = getStatusBadgeInfo();
+    const tabs = [
+        { id: 'usage', icon: 'fa-chart-pie', label: '用量与缓存' },
+        { id: 'details', icon: 'fa-list-ul', label: '调用明细' },
+        { id: 'settings', icon: 'fa-sliders', label: '设置与开关' }
+    ];
+    const bodyHtml = state.consoleTab === 'details'
+        ? renderConsoleDetailsTabHtml()
+        : (state.consoleTab === 'settings' ? renderConsoleSettingsTabHtml() : renderConsoleUsageTabHtml());
+
+    overlay.innerHTML = `
+        <div class="st-acp-modal-card st-acp-console-card" role="dialog" aria-label="Google Antigravity ACP 控制台">
+            <div class="st-acp-console-header">
+                <div class="st-acp-title-row">
+                    <b>Google Antigravity ACP 控制台</b>
+                    <span class="st-acp-badge ${badgeClass}">${escapeHtml(badgeText)}</span>
+                    ${state.tierName ? `<span class="st-acp-badge tier">${escapeHtml(state.tierName)}</span>` : ''}
+                </div>
+                <div class="menu_button" data-acp-action="close-console"><i class="fa-solid fa-xmark"></i> 关闭</div>
+            </div>
+            <div class="st-acp-console-tabs">
+                ${tabs.map(t => `
+                    <button type="button" class="st-acp-tab-btn ${state.consoleTab === t.id ? 'is-active' : ''}" data-acp-tab="${t.id}">
+                        <i class="fa-solid ${t.icon}"></i> ${t.label}
+                    </button>
+                `).join('')}
+            </div>
+            <div class="st-acp-console-body">${bodyHtml}</div>
+        </div>
+    `;
+
+    const newBody = overlay.querySelector('.st-acp-console-body');
+    if (newBody && prevScrollTop > 0) newBody.scrollTop = prevScrollTop;
+    bindCardEvents(overlay);
+};
+
+const openConsoleModal = (tab = '') => {
+    if (tab && ['usage', 'details', 'settings'].includes(tab)) {
+        state.consoleTab = tab;
+        writeStoredPref(CONSOLE_TAB_STORAGE_KEY, tab);
+    }
+    state.consoleOpen = true;
+    renderConsoleModal({ force: true });
+    void refreshUsageDashboard({ silent: true });
+    if (state.status === 'unknown' || state.quota === null) {
+        void refreshStatus({ includeQuota: true, refresh: false, silent: true });
+    }
 };
 
 const bindCardEvents = (container) => {
@@ -874,7 +1295,11 @@ const bindCardEvents = (container) => {
         el.addEventListener('click', async (ev) => {
             ev.preventDefault();
             const action = el.getAttribute('data-acp-action');
-            if (action === 'switch-acp') await switchToAcpMode();
+            if (action === 'open-console') openConsoleModal();
+            else if (action === 'close-console') closeConsoleModal();
+            else if (action === 'refresh-usage') await refreshUsageDashboard();
+            else if (action === 'clear-usage') await clearUsageDashboard();
+            else if (action === 'switch-acp') await switchToAcpMode();
             else if (action === 'refresh') {
                 await refreshStatus({ includeQuota: true, refresh: true });
                 if (state.authenticated && isCurrentlyUsingAcp()) triggerStReconnect();
@@ -898,6 +1323,31 @@ const bindCardEvents = (container) => {
             } else if (action === 'edit-summary') {
                 openSummaryEditorModal();
             }
+        });
+    });
+
+    container.querySelectorAll('[data-acp-tab]').forEach((btn) => {
+        btn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            const tab = btn.getAttribute('data-acp-tab');
+            if (!['usage', 'details', 'settings'].includes(tab)) return;
+            state.consoleTab = tab;
+            writeStoredPref(CONSOLE_TAB_STORAGE_KEY, tab);
+            renderConsoleModal({ force: true });
+            if ((tab === 'usage' || tab === 'details') && !state.usageDashboard && !state.usageLoading) {
+                void refreshUsageDashboard({ silent: true });
+            }
+        });
+    });
+
+    container.querySelectorAll('[data-acp-period]').forEach((btn) => {
+        btn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            const period = btn.getAttribute('data-acp-period');
+            if (!['today', '7d', '30d', 'all'].includes(period)) return;
+            state.usagePeriod = period;
+            writeStoredPref(CONSOLE_PERIOD_STORAGE_KEY, period);
+            void refreshUsageDashboard();
         });
     });
 
@@ -985,7 +1435,7 @@ const bindCardEvents = (container) => {
 };
 
 const renderAllPanels = () => {
-    // 1. 扩展设置面板（始终可用）
+    // 1. 扩展设置面板（精简入口卡片，开关统一收口进控制台）
     const extHost = document.getElementById('st_acp_ext_container');
     if (extHost) {
         extHost.innerHTML = renderControlCardHtml('ext');
@@ -1009,10 +1459,15 @@ const renderAllPanels = () => {
         }
     }
 
-    // 3. 聊天栏魔棒菜单快捷入口（仅在启用 ACP 时显示）
+    // 3. 聊天栏魔棒菜单快捷入口
     const wandBtn = document.getElementById('st_acp_wand_rollover');
     if (wandBtn) {
         wandBtn.style.display = isCurrentlyUsingAcp() ? '' : 'none';
+    }
+
+    // 4. 若控制台弹窗已打开，同步刷新
+    if (state.consoleOpen) {
+        renderConsoleModal({ force: false });
     }
 };
 
@@ -1043,8 +1498,20 @@ const mountUi = () => {
         customForm.appendChild(inlineBox);
     }
 
-    // 3. 挂载到聊天输入框魔棒菜单 #extensionsMenu，方便不展开设置栏直接手动总结
+    // 3. 挂载到聊天输入框魔棒菜单 #extensionsMenu
     const extMenu = document.getElementById('extensionsMenu');
+    if (extMenu && !document.getElementById('st_acp_wand_console')) {
+        const consoleItem = document.createElement('div');
+        consoleItem.id = 'st_acp_wand_console';
+        consoleItem.className = 'list-group-item flex-container flexGap5 interactable';
+        consoleItem.title = '打开 Google Antigravity ACP 用量、缓存、调用明细与设置控制台';
+        consoleItem.innerHTML = '<i class="fa-solid fa-sliders"></i><span>打开 ACP 控制台</span>';
+        consoleItem.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            openConsoleModal();
+        });
+        extMenu.appendChild(consoleItem);
+    }
     if (extMenu && !document.getElementById('st_acp_wand_rollover')) {
         const item = document.createElement('div');
         item.id = 'st_acp_wand_rollover';
@@ -1058,19 +1525,36 @@ const mountUi = () => {
         extMenu.appendChild(item);
     }
 
-    // 监听 Custom URL 变化以动态展开/收起内联 ACP 控制条
+    // 4. ESC 关闭控制台弹窗
+    if (!document.body.dataset.stAcpEscBound) {
+        document.body.dataset.stAcpEscBound = '1';
+        document.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Escape' && state.consoleOpen) {
+                closeConsoleModal();
+            }
+        });
+    }
+
+    // 监听 Custom URL 与 API 源切换以动态更新 ACP 状态
+    const onApiSourceChange = () => {
+        renderAllPanels();
+        if (isCurrentlyUsingAcp() && state.status === 'unknown') {
+            refreshStatus({ includeQuota: false, refresh: false, silent: true });
+        }
+    };
     const urlInput = document.getElementById('custom_api_url_text');
     if (urlInput && !urlInput.dataset.stAcpBound) {
         urlInput.dataset.stAcpBound = '1';
-        const onUrlChange = () => {
-            renderAllPanels();
-            if (isCurrentlyUsingAcp() && state.status === 'unknown') {
-                refreshStatus({ includeQuota: false, refresh: false, silent: true });
-            }
-        };
-        urlInput.addEventListener('input', onUrlChange);
-        urlInput.addEventListener('change', onUrlChange);
+        urlInput.addEventListener('input', onApiSourceChange);
+        urlInput.addEventListener('change', onApiSourceChange);
     }
+    ['main_api', 'chat_completion_source'].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el && !el.dataset.stAcpBound) {
+            el.dataset.stAcpBound = '1';
+            el.addEventListener('change', onApiSourceChange);
+        }
+    });
 
     // 监听 SillyTavern 生命周期与连接配置文件切换事件，确保 UI 始终同步。
     const ctx = getContextSafe();

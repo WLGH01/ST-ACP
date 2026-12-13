@@ -420,6 +420,8 @@ export const createStAcpFetchInterceptor = ({
     getHeaders = () => ({ 'Content-Type': 'application/json' }),
     getSettings = () => ({ allowQuietTasks: false, defaultReasoningEffort: '', deduplicateTrailingNotes: false, trailingDedupMode: 'off', trailingRefreshInterval: 0 }),
     getConversationKey = () => 'default',
+    getChatLabel = () => '',
+    getAssistantName = () => '',
     getRolloverSummary = () => '',
     onSessionEvent = null,
     onUsageEvent = null,
@@ -522,6 +524,12 @@ export const createStAcpFetchInterceptor = ({
         const finalMessages = (!isQuiet && !isTest)
             ? injectRolloverSummaryIntoMessages(rawMessages, getRolloverSummary?.() || '')
             : rawMessages;
+        const explicitAssistantName = String(payload.char_name || '').trim();
+        const messagesUseName = rawMessages.some(m => m && typeof m === 'object' && String(m.name || '').trim());
+        const assistantName = explicitAssistantName || ((!isQuiet && !isTest && messagesUseName) ? String(getAssistantName?.() || '').trim() : '');
+        const chatLabel = isTest
+            ? '连接测试'
+            : (isQuiet ? '后台任务' : String(getChatLabel?.() || '').trim());
 
         const onAbort = () => sendCancel(turnId, reqHeaders);
         if (init?.signal?.aborted) {
@@ -544,7 +552,8 @@ export const createStAcpFetchInterceptor = ({
                     model: String(payload.model || ''),
                     messages: finalMessages,
                     reasoningEffort,
-                    assistantName: String(payload.char_name || ''),
+                    assistantName,
+                    chatLabel,
                     resetSession: Boolean(isQuiet || isTest),
                     deduplicateTrailingNotes: Boolean(settings.deduplicateTrailingNotes),
                     trailingDedupMode: String(settings.trailingDedupMode || ''),

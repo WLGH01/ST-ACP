@@ -11,6 +11,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AcpRuntimeBridge, sanitizeLogText } from './acp-runtime.mjs';
+import { AcpUsageLedger, LEDGER_FILE_NAME, sanitizeChatLabel } from './acp-usage-ledger.mjs';
 
 export const info = {
     id: 'antigravity-acp',
@@ -51,8 +52,20 @@ const createUserAcpPool = ({
     log = (...args) => console.log(new Date().toISOString(), ...args)
 }) => {
     const pool = new Map();
+    const ledgers = new Map();
     const usersRoot = path.join(acpRoot, 'users');
     const persistentBin = path.join(acpRoot, 'bin', process.platform === 'win32' ? 'agy.exe' : 'agy');
+
+    const getOrCreateLedger = (rawHandle) => {
+        const handle = sanitizeUserHandle(rawHandle);
+        let ledger = ledgers.get(handle);
+        if (ledger) return ledger;
+        const userDir = path.join(usersRoot, handle);
+        fs.mkdirSync(userDir, { recursive: true, mode: 0o700 });
+        ledger = new AcpUsageLedger(path.join(userDir, LEDGER_FILE_NAME));
+        ledgers.set(handle, ledger);
+        return ledger;
+    };
 
     const getOrCreate = (rawHandle) => {
         const handle = sanitizeUserHandle(rawHandle);
@@ -83,6 +96,7 @@ const createUserAcpPool = ({
     };
 
     const disposeUser = async (handle) => {
+        ledgers.delete(handle);
         const bridge = pool.get(handle);
         if (!bridge) return;
         pool.delete(handle);
@@ -106,9 +120,65 @@ const createUserAcpPool = ({
     const disposeAll = async () => {
         clearInterval(reaper);
         await Promise.all([...pool.keys()].map(h => disposeUser(h)));
+        ledgers.clear();
     };
 
-    return { getOrCreate, disposeUser, disposeAll, size: () => pool.size };
+    return { getOrCreate, getOrCreateLedger, disposeUser, disposeAll, size: () => pool.size };
+};
+
+const resolveChatLabel = (body, conversationKey) => {
+    const explicit = String(body?.chatLabel || '').trim();
+    if (explicit) return sanitizeChatLabel(explicit);
+    const key = String(conversationKey || '');
+    if (key.startsWith('aux::rollover')) return '前情总结';
+    if (key.startsWith('aux::test')) return '连接测试';
+    if (key.startsWith('aux::quiet')) return '后台任务';
+    return sanitizeChatLabel(body?.assistantName || '');
+};
+
+const buildLedgerPayload = ({
+    body,
+    startedAt,
+    status,
+    errorCode = '',
+    sessionInfo = null,
+    usage = null,
+    contextUsage = null,
+    result = null
+}) => {
+    const conversationKey = String(body?.conversationKey || 'default');
+    const u = result?.usage || usage || null;
+    const promptTokens = Number(u?.prompt_tokens || 0) || 0;
+    const cachedTokens = Number(u?.prompt_tokens_details?.cached_tokens || 0) || 0;
+    const inputTokens = Math.max(0, promptTokens - cachedTokens);
+    const outputTokens = Number(u?.completion_tokens || 0) || 0;
+    const thoughtTokens = Number(u?.completion_tokens_details?.reasoning_tokens || 0) || 0;
+    const totalTokens = Number(u?.total_tokens || (inputTokens + cachedTokens + outputTokens)) || 0;
+
+    const reused = Boolean(result?.sessionReused ?? sessionInfo?.reused);
+    const resumed = Boolean(result?.sessionResumed ?? sessionInfo?.resumed);
+    const sessionMode = resumed ? 'resumed' : (reused ? 'reused' : 'fresh');
+    const ctx = result?.contextUsage || contextUsage || null;
+
+    return {
+        ts: Date.now(),
+        modelId: String(result?.modelId || sessionInfo?.modelId || body?.model || 'default'),
+        chatLabel: resolveChatLabel(body, conversationKey),
+        conversationKey,
+        sessionId: String(result?.sessionId || sessionInfo?.sessionId || ''),
+        sessionMode,
+        chunkCount: Number(result?.chunkCount || sessionInfo?.chunked?.chunkCount || 1) || 1,
+        inputTokens,
+        cachedTokens,
+        outputTokens,
+        thoughtTokens,
+        totalTokens,
+        contextUsed: Number(ctx?.used || 0) || 0,
+        contextSize: Number(ctx?.size || 0) || 0,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        status,
+        errorCode: String(errorCode || '')
+    };
 };
 
 let activePool = null;
@@ -133,6 +203,37 @@ export async function init(router, options = {}) {
     activePool = pool;
 
     const getBridge = (req) => pool.getOrCreate(req?.user?.handle || 'default-user');
+    const getLedger = (req) => pool.getOrCreateLedger(req?.user?.handle || 'default-user');
+
+    router.get('/usage', (req, res) => {
+        try {
+            const ledger = getLedger(req);
+            const dashboard = ledger.getDashboard({
+                period: req.query?.period || 'today',
+                limit: req.query?.limit || 50
+            });
+            res.set('Cache-Control', 'no-store');
+            return res.status(200).json({ ok: true, ...dashboard });
+        } catch (error) {
+            return res.status(500).json({
+                ok: false,
+                error: sanitizeLogText(error?.message || '读取用量账本失败')
+            });
+        }
+    });
+
+    router.post('/usage/clear', async (req, res) => {
+        try {
+            const ledger = getLedger(req);
+            await ledger.clear();
+            return res.status(200).json({ ok: true });
+        } catch (error) {
+            return res.status(500).json({
+                ok: false,
+                error: sanitizeLogText(error?.message || '清空用量账本失败')
+            });
+        }
+    });
 
     router.get('/status', async (req, res) => {
         try {
@@ -244,6 +345,7 @@ export async function init(router, options = {}) {
 
     router.post('/chat', async (req, res) => {
         const bridge = getBridge(req);
+        const ledger = getLedger(req);
         const body = req.body && typeof req.body === 'object' ? req.body : {};
         if (!Array.isArray(body.messages) || !body.messages.length) {
             return res.status(400).json({ ok: false, error: '缺少对话上下文 messages' });
@@ -258,6 +360,10 @@ export async function init(router, options = {}) {
         res.on('close', onClientClose);
 
         const startedAt = Date.now();
+        let lastSessionInfo = null;
+        let lastContextUsage = null;
+        let lastUsage = null;
+
         if (stream) {
             // 关键：SillyTavern 全局启用了 Express compression()（Brotli/Gzip），
             // Cache-Control 必须包含 no-transform 才能让 compression 跳过 SSE 响应，
@@ -295,24 +401,54 @@ export async function init(router, options = {}) {
                     timeoutMs: body.timeoutMs,
                     signal: controller.signal,
                     onEvent: (event) => {
-                        if (event.type === 'session') writeSseEvent(res, 'session', event);
-                        else if (event.type === 'thought') writeSseEvent(res, 'thought', { text: event.text });
-                        else if (event.type === 'text') writeSseEvent(res, 'text', { text: event.text });
-                        else if (event.type === 'usage') writeSseEvent(res, 'usage', { usage: event.usage });
-                        else if (event.type === 'context_usage') writeSseEvent(res, 'context_usage', { used: event.used, size: event.size });
+                        if (event.type === 'session') {
+                            lastSessionInfo = event;
+                            writeSseEvent(res, 'session', event);
+                        } else if (event.type === 'thought') {
+                            writeSseEvent(res, 'thought', { text: event.text });
+                        } else if (event.type === 'text') {
+                            writeSseEvent(res, 'text', { text: event.text });
+                        } else if (event.type === 'usage') {
+                            lastUsage = event.usage;
+                            writeSseEvent(res, 'usage', { usage: event.usage });
+                        } else if (event.type === 'context_usage') {
+                            lastContextUsage = { used: event.used, size: event.size };
+                            writeSseEvent(res, 'context_usage', { used: event.used, size: event.size });
+                        }
                     }
                 });
                 log(`[ST-ACP] 对话完成 turn=${turnId} model=${result.modelId} reused=${result.sessionReused} ms=${Date.now() - startedAt}`);
+                await ledger.append(buildLedgerPayload({
+                    body,
+                    startedAt,
+                    status: 'ok',
+                    sessionInfo: lastSessionInfo,
+                    usage: lastUsage,
+                    contextUsage: lastContextUsage,
+                    result
+                })).catch(() => {});
                 writeSseEvent(res, 'done', {
                     turnId: result.turnId,
                     sessionId: result.sessionId,
                     sessionReused: result.sessionReused,
+                    sessionResumed: result.sessionResumed,
+                    chunkCount: result.chunkCount,
                     modelId: result.modelId,
                     stopReason: result.stopReason,
                     usage: result.usage
                 });
             } catch (error) {
                 if (error?.cancelled || controller.signal.aborted) {
+                    await ledger.append(buildLedgerPayload({
+                        body,
+                        startedAt,
+                        status: 'cancelled',
+                        errorCode: 'CANCELLED',
+                        sessionInfo: lastSessionInfo,
+                        usage: error?.partial?.usage || lastUsage,
+                        contextUsage: error?.partial?.contextUsage || lastContextUsage,
+                        result: error?.partial || null
+                    })).catch(() => {});
                     writeSseEvent(res, 'done', {
                         turnId,
                         stopReason: 'cancelled',
@@ -320,6 +456,15 @@ export async function init(router, options = {}) {
                     });
                 } else {
                     log(`[ST-ACP] 对话失败 turn=${turnId}: ${sanitizeLogText(error?.message || error)}`);
+                    await ledger.append(buildLedgerPayload({
+                        body,
+                        startedAt,
+                        status: 'error',
+                        errorCode: error?.code || String(error?.statusCode || 502),
+                        sessionInfo: lastSessionInfo,
+                        usage: lastUsage,
+                        contextUsage: lastContextUsage
+                    })).catch(() => {});
                     writeSseEvent(res, 'error', {
                         error: sanitizeLogText(error?.message || 'ACP 对话失败'),
                         code: error?.code || '',
@@ -347,15 +492,48 @@ export async function init(router, options = {}) {
                 trailingDedupMode: String(body.trailingDedupMode || ''),
                 trailingRefreshInterval: Number(body.trailingRefreshInterval) || 0,
                 timeoutMs: body.timeoutMs,
-                signal: controller.signal
+                signal: controller.signal,
+                onEvent: (event) => {
+                    if (event.type === 'session') lastSessionInfo = event;
+                    else if (event.type === 'usage') lastUsage = event.usage;
+                    else if (event.type === 'context_usage') lastContextUsage = { used: event.used, size: event.size };
+                }
             });
             log(`[ST-ACP] 对话完成(非流式) turn=${turnId} model=${result.modelId} reused=${result.sessionReused} ms=${Date.now() - startedAt}`);
+            await ledger.append(buildLedgerPayload({
+                body,
+                startedAt,
+                status: 'ok',
+                sessionInfo: lastSessionInfo,
+                usage: lastUsage,
+                contextUsage: lastContextUsage,
+                result
+            })).catch(() => {});
             return res.status(200).json({ ok: true, ...result });
         } catch (error) {
             if (error?.cancelled || controller.signal.aborted) {
+                await ledger.append(buildLedgerPayload({
+                    body,
+                    startedAt,
+                    status: 'cancelled',
+                    errorCode: 'CANCELLED',
+                    sessionInfo: lastSessionInfo,
+                    usage: error?.partial?.usage || lastUsage,
+                    contextUsage: error?.partial?.contextUsage || lastContextUsage,
+                    result: error?.partial || null
+                })).catch(() => {});
                 return res.status(499).json({ ok: false, cancelled: true, error: '已停止生成' });
             }
             log(`[ST-ACP] 对话失败(非流式) turn=${turnId}: ${sanitizeLogText(error?.message || error)}`);
+            await ledger.append(buildLedgerPayload({
+                body,
+                startedAt,
+                status: 'error',
+                errorCode: error?.code || String(error?.statusCode || 502),
+                sessionInfo: lastSessionInfo,
+                usage: lastUsage,
+                contextUsage: lastContextUsage
+            })).catch(() => {});
             return res.status(error?.statusCode || 502).json({
                 ok: false,
                 error: sanitizeLogText(error?.message || 'ACP 对话失败'),

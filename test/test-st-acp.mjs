@@ -28,6 +28,7 @@ import {
     planAcpTurn
 } from '../server-plugin/acp-message-adapter.mjs';
 import { AcpRuntimeBridge } from '../server-plugin/acp-runtime.mjs';
+import { AcpUsageLedger } from '../server-plugin/acp-usage-ledger.mjs';
 import {
     ACP_SENTINEL_URL,
     ROLLOVER_SUMMARY_MARKER,
@@ -1143,6 +1144,121 @@ try {
         assert.equal(r3.sessionReused, false, 'session/resume 找不到会话时应回退创建新会话');
         assert.notEqual(r3.sessionId, r1.sessionId);
         await b3.dispose();
+    });
+
+    console.log('\n[6] 本地用量账本、缓存/调用明细聚合与审计缺陷回归测试');
+    await checkAsync('AcpUsageLedger 原子落盘、周期聚合、命中率统计与清空', async () => {
+        const ledgerFile = path.join(tmpDir, 'ledger-unit.json');
+        const l1 = new AcpUsageLedger(ledgerFile, { maxRecords: 20 });
+        const now = Date.now();
+        await l1.append({
+            ts: now - 10 * 24 * 60 * 60 * 1000,
+            modelId: 'claude-sonnet-4-6',
+            chatLabel: '十天前对话\n换行脱敏',
+            conversationKey: 'char::old',
+            sessionMode: 'fresh',
+            inputTokens: 1000,
+            cachedTokens: 0,
+            outputTokens: 200,
+            thoughtTokens: 50,
+            totalTokens: 1200,
+            durationMs: 900,
+            status: 'ok'
+        });
+        await l1.append({
+            ts: now - 60_000,
+            modelId: 'gemini-4-neon-high',
+            chatLabel: '星澜酒馆',
+            conversationKey: 'char::star',
+            sessionMode: 'reused',
+            chunkCount: 2,
+            inputTokens: 200,
+            cachedTokens: 800,
+            outputTokens: 300,
+            thoughtTokens: 100,
+            totalTokens: 1300,
+            durationMs: 1200,
+            status: 'ok'
+        });
+
+        // 新建实例验证跨进程读取持久化
+        const l2 = new AcpUsageLedger(ledgerFile, { maxRecords: 20 });
+        const todayDash = l2.getDashboard({ period: 'today', now });
+        assert.equal(todayDash.summary.calls, 1);
+        assert.equal(todayDash.summary.cacheHitRatePct, 80);
+        assert.equal(todayDash.summary.sessionReuseRatePct, 100);
+        assert.equal(todayDash.summary.chunkedCalls, 1);
+
+        const allDash = l2.getDashboard({ period: 'all', now });
+        assert.equal(allDash.summary.calls, 2);
+        assert.equal(allDash.summary.cachedTokens, 800);
+        assert.equal(allDash.summary.inputTokens, 1200);
+        assert.equal(allDash.summary.cacheHitRatePct, 40);
+        assert.equal(allDash.byModel.length, 2);
+        assert.equal(allDash.byChat[0].chatLabel, '星澜酒馆');
+        assert.ok(!allDash.recent[1].chatLabel.includes('\n'), 'chatLabel 应剥离换行控制字符');
+
+        await l2.clear();
+        assert.equal(l2.getDashboard({ period: 'all', now }).summary.calls, 0);
+    });
+
+    await checkAsync('端到端 GET /usage + POST /usage/clear 记录 /chat 调用明细与智能 assistantName 转发', async () => {
+        const clearRes = await fetch(`${baseUrl}/api/plugins/antigravity-acp/usage/clear`, { method: 'POST' });
+        assert.equal(clearRes.status, 200);
+
+        const uFetch = createStAcpFetchInterceptor({
+            originalFetch: baseFetch,
+            getConversationKey: () => 'char::300::usage-e2e',
+            getChatLabel: () => '控制台测试对话',
+            getAssistantName: () => '星澜'
+        });
+
+        await (await uFetch('/api/backends/chat-completions/generate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                chat_completion_source: 'custom',
+                custom_url: ACP_SENTINEL_URL,
+                model: 'gemini-4-neon-high',
+                stream: false,
+                messages: [
+                    { role: 'system', content: '设定' },
+                    { role: 'user', name: '旅人', content: '你好星澜' }
+                ]
+            })
+        })).json();
+
+        await (await uFetch('/api/backends/chat-completions/generate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                chat_completion_source: 'custom',
+                custom_url: ACP_SENTINEL_URL,
+                model: 'gemini-4-neon-high',
+                stream: true,
+                messages: [
+                    { role: 'system', content: '设定' },
+                    { role: 'user', name: '旅人', content: '你好星澜' },
+                    { role: 'assistant', name: '星澜', content: '你好，旅人！欢迎来到酒馆。' },
+                    { role: 'user', name: '旅人', content: '再来一杯' }
+                ]
+            })
+        })).text();
+
+        const usageRes = await (await fetch(`${baseUrl}/api/plugins/antigravity-acp/usage?period=today`)).json();
+        assert.equal(usageRes.ok, true);
+        assert.equal(usageRes.summary.calls, 2);
+        assert.equal(usageRes.summary.freshCalls, 1);
+        assert.equal(usageRes.summary.reusedCalls, 1, '当 ST 消息含 name 且缺 char_name 时，getAssistantName 应匹配并命中复用');
+        assert.equal(usageRes.summary.cachedTokens, 120);
+        assert.equal(usageRes.summary.inputTokens, 240);
+        assert.equal(usageRes.recent[0].chatLabel, '控制台测试对话');
+        assert.equal(usageRes.recent[0].sessionMode, 'reused');
+        assert.equal(usageRes.recent[1].sessionMode, 'fresh');
+
+        await fetch(`${baseUrl}/api/plugins/antigravity-acp/usage/clear`, { method: 'POST' });
+        const afterClear = await (await fetch(`${baseUrl}/api/plugins/antigravity-acp/usage?period=all`)).json();
+        assert.equal(afterClear.summary.calls, 0);
     });
 } finally {
     await plugin.exit();

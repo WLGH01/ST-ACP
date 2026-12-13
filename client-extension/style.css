@@ -75,10 +75,17 @@
     margin: 6px 0;
 }
 
-.st-acp-actions .menu_button {
+.st-acp-actions .menu_button,
+.st-acp-console-header .menu_button,
+.st-acp-modal-header .menu_button {
     width: auto !important;
+    flex: none;
+    display: inline-flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 5px;
     margin: 0;
-    padding: 5px 10px;
+    padding: 5px 12px;
     font-size: 0.86em;
     white-space: nowrap;
 }

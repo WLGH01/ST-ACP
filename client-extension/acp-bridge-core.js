@@ -602,11 +602,16 @@ export const createStAcpFetchInterceptor = ({
                 onSessionEvent?.({
                     sessionId: data.sessionId,
                     reused: Boolean(data.sessionReused),
-                    modelId: data.modelId || payload.model || ''
+                    resumed: Boolean(data.sessionResumed),
+                    modelId: data.modelId || payload.model || '',
+                    ...(Number(data.chunkCount) > 1 ? { chunked: { chunkCount: Number(data.chunkCount) } } : {})
                 });
             }
             if (!isQuiet && !isTest && data?.usage) {
                 onUsageEvent?.(data.usage);
+            }
+            if (!isQuiet && !isTest && data?.contextUsage) {
+                onContextUsage?.(data.contextUsage);
             }
 
             const message = {

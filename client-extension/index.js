@@ -327,7 +327,7 @@ const refreshStatus = async ({ includeQuota = false, refresh = false, silent = f
         return null;
     } finally {
         state.loading = false;
-        renderAllPanels();
+        renderAllPanels({ forceConsole: !silent });
     }
 };
 
@@ -398,11 +398,9 @@ const startLogin = async ({ forceCodeFlow = false } = {}) => {
         notify('error', state.error);
     } finally {
         state.authBusy = false;
-        renderAllPanels();
+        renderAllPanels({ forceConsole: true });
     }
 };
-
-const completeLogin = async (codeOrUrl) => {
     if (state.authBusy) return;
     const cleaned = String(codeOrUrl || '').trim();
     if (!cleaned) {
@@ -434,13 +432,13 @@ const completeLogin = async (codeOrUrl) => {
         notify('error', state.error);
     } finally {
         state.authBusy = false;
-        renderAllPanels();
+        renderAllPanels({ forceConsole: true });
     }
 };
 
 const cancelLogin = async () => {
     clearPendingLogin();
-    renderAllPanels();
+    renderAllPanels({ forceConsole: true });
     await apiRequest('/auth/cancel', { method: 'POST', body: {} }).catch(() => {});
 };
 
@@ -469,7 +467,7 @@ const logoutAcp = async () => {
         notify('error', error?.message || '退出登录失败');
     } finally {
         state.authBusy = false;
-        renderAllPanels();
+        renderAllPanels({ forceConsole: true });
     }
 };
 
@@ -485,7 +483,7 @@ const resetCurrentSession = async () => {
         state.lastContextUsage = null;
         state.lastChunkCount = 0;
         notify('success', '已重置当前对话的 ACP 会话，下一轮将同步完整上下文');
-        renderAllPanels();
+        renderAllPanels({ forceConsole: true });
     } catch (error) {
         notify('error', error?.message || '重置 ACP 会话失败');
     }
@@ -1295,6 +1293,13 @@ const bindCardEvents = (container) => {
         el.addEventListener('click', async (ev) => {
             ev.preventDefault();
             const action = el.getAttribute('data-acp-action');
+            const codeValue = action === 'submit-code'
+                ? (container.querySelector('[data-acp-input="code"]')?.value || '')
+                : '';
+            const active = document.activeElement;
+            if (active && container.contains(active) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) && typeof active.blur === 'function') {
+                active.blur();
+            }
             if (action === 'open-console') openConsoleModal();
             else if (action === 'close-console') closeConsoleModal();
             else if (action === 'refresh-usage') await refreshUsageDashboard();
@@ -1316,8 +1321,7 @@ const bindCardEvents = (container) => {
                     notify('warning', '复制失败，请直接点击链接打开');
                 }
             } else if (action === 'submit-code') {
-                const input = container.querySelector('[data-acp-input="code"]');
-                await completeLogin(input?.value || '');
+                await completeLogin(codeValue);
             } else if (action === 'manual-rollover') {
                 await runManualRollover();
             } else if (action === 'edit-summary') {
@@ -1364,7 +1368,7 @@ const bindCardEvents = (container) => {
             const s = getExtSettings();
             s.allowQuietTasks = !blockQuiet.checked;
             saveExtSettings();
-            renderAllPanels();
+            renderAllPanels({ forceConsole: true });
         });
     }
 
@@ -1377,7 +1381,7 @@ const bindCardEvents = (container) => {
             s.trailingDedupMode = val;
             s.deduplicateTrailingNotes = val !== 'off';
             saveExtSettings();
-            renderAllPanels();
+            renderAllPanels({ forceConsole: true });
         });
     });
 
@@ -1388,7 +1392,7 @@ const bindCardEvents = (container) => {
             const parsed = Math.round(Number(trailingRefreshInput.value));
             s.trailingRefreshInterval = Number.isFinite(parsed) ? Math.max(0, Math.min(50, parsed)) : 0;
             saveExtSettings();
-            renderAllPanels();
+            renderAllPanels({ forceConsole: true });
         });
     }
 
@@ -1398,7 +1402,7 @@ const bindCardEvents = (container) => {
             const s = getExtSettings();
             s.autoRolloverEnabled = Boolean(autoRolloverToggle.checked);
             saveExtSettings();
-            renderAllPanels();
+            renderAllPanels({ forceConsole: true });
         });
     }
 
@@ -1409,7 +1413,7 @@ const bindCardEvents = (container) => {
             const val = Math.max(4, Math.min(500, Math.round(Number(intervalInput.value) || DEFAULT_SETTINGS.rolloverFloorInterval)));
             s.rolloverFloorInterval = val;
             saveExtSettings();
-            renderAllPanels();
+            renderAllPanels({ forceConsole: true });
         });
     }
 
@@ -1420,7 +1424,7 @@ const bindCardEvents = (container) => {
             const val = Math.max(0, Math.min(20, Math.round(Number(keepInput.value) || 0)));
             s.rolloverKeepFloors = val;
             saveExtSettings();
-            renderAllPanels();
+            renderAllPanels({ forceConsole: true });
         });
     }
 
@@ -1434,7 +1438,7 @@ const bindCardEvents = (container) => {
     }
 };
 
-const renderAllPanels = () => {
+const renderAllPanels = ({ forceConsole = false } = {}) => {
     // 1. 扩展设置面板（精简入口卡片，开关统一收口进控制台）
     const extHost = document.getElementById('st_acp_ext_container');
     if (extHost) {
@@ -1467,7 +1471,7 @@ const renderAllPanels = () => {
 
     // 4. 若控制台弹窗已打开，同步刷新
     if (state.consoleOpen) {
-        renderConsoleModal({ force: false });
+        renderConsoleModal({ force: forceConsole });
     }
 };
 

@@ -25,7 +25,8 @@ import {
     ACP_PROMPT_TOO_LARGE_ERROR_CODE,
     computeNextConfirmedPrefix,
     planAcpPromptChunks,
-    planAcpTurn
+    planAcpTurn,
+    resolveTurnUsage
 } from '../server-plugin/acp-message-adapter.mjs';
 import { AcpRuntimeBridge } from '../server-plugin/acp-runtime.mjs';
 import { AcpUsageLedger } from '../server-plugin/acp-usage-ledger.mjs';
@@ -1259,6 +1260,120 @@ try {
         await fetch(`${baseUrl}/api/plugins/antigravity-acp/usage/clear`, { method: 'POST' });
         const afterClear = await (await fetch(`${baseUrl}/api/plugins/antigravity-acp/usage?period=all`)).json();
         assert.equal(afterClear.summary.calls, 0);
+    });
+
+    await checkAsync('ACP 未返回 usage / cachedReadTokens 时本地估算缓存命中率与用量兜底', async () => {
+        const freshEstimated = resolveTurnUsage({
+            rawUsage: null,
+            sessionReused: false,
+            previousContextUsed: 0,
+            systemPrompt: '你是酒馆助手',
+            sessionSystemPrompt: '系统指令',
+            promptBlocks: [{ type: 'text', text: '你好世界，请介绍一下自己' }],
+            prefixEntries: [],
+            outputText: '你好！我是酒馆助手。',
+            reasoningText: '先打个招呼'
+        });
+        assert.ok(freshEstimated && freshEstimated.estimated === true);
+        assert.equal(freshEstimated.prompt_tokens_details.cached_tokens, 0);
+        assert.ok(freshEstimated.prompt_tokens > 0);
+        assert.ok(freshEstimated.completion_tokens > 0);
+
+        const reusedFromContext = resolveTurnUsage({
+            rawUsage: null,
+            sessionReused: true,
+            previousContextUsed: 12000,
+            systemPrompt: '你是酒馆助手',
+            sessionSystemPrompt: '系统指令',
+            promptBlocks: [{ type: 'text', text: '继续' }],
+            prefixEntries: [{ text: '你好' }, { text: '你好！' }],
+            outputText: '好的，我们继续。',
+            reasoningText: ''
+        });
+        assert.equal(reusedFromContext.estimated, true);
+        assert.equal(reusedFromContext.cache_estimated, true);
+        assert.equal(reusedFromContext.prompt_tokens_details.cached_tokens, 12000);
+        assert.ok(reusedFromContext.prompt_tokens > 12000);
+
+        const partialNoCache = resolveTurnUsage({
+            rawUsage: { inputTokens: 80, outputTokens: 20, cachedReadTokens: 0, totalTokens: 100 },
+            sessionReused: true,
+            previousContextUsed: 5000,
+            promptBlocks: [{ type: 'text', text: '继续' }],
+            outputText: '收到'
+        });
+        assert.equal(partialNoCache.cache_estimated, true);
+        assert.equal(partialNoCache.estimated, undefined);
+        assert.equal(partialNoCache.prompt_tokens_details.cached_tokens, 5000);
+        assert.equal(partialNoCache.prompt_tokens, 5080);
+        assert.equal(partialNoCache.completion_tokens, 20);
+
+        // 端到端：Mock ACP 省略 session/prompt 的 usage 字段，验证复用会话后账本能估算缓存命中率
+        const noUsageAcpScript = path.join(tmpDir, 'mock-acp-no-usage.mjs');
+        await fs.writeFile(noUsageAcpScript, `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+let seq = 0;
+rl.on('line', (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    const { id, method, params } = msg;
+    if (method === 'initialize') {
+        send({ jsonrpc: '2.0', id, result: { protocolVersion: 1, agentInfo: { name: 'MockNoUsage', version: '1.0.0' }, agentCapabilities: { loadSession: true } } });
+    } else if (method === 'session/new') {
+        seq += 1;
+        send({ jsonrpc: '2.0', id, result: { sessionId: 'no-usage-sess-' + seq, models: { availableModels: [{ modelId: 'm1', name: 'M1' }], currentModelId: 'm1' }, configOptions: [] } });
+    } else if (method === 'session/prompt') {
+        const sid = params.sessionId;
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '第一轮回复内容' } } } });
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'usage_update', used: 2400, size: 1000000 } } });
+        send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+    }
+});
+        `.trim(), 'utf8');
+
+        const noUsageHome = path.join(tmpDir, 'no-usage-home');
+        const noUsageData = path.join(tmpDir, 'no-usage-data');
+        await fs.mkdir(path.join(noUsageHome, '.gemini'), { recursive: true });
+        await fs.writeFile(path.join(noUsageHome, '.gemini', 'mock-authed'), '1', 'utf8');
+
+        const noUsageBridge = new AcpRuntimeBridge({
+            binary: process.execPath,
+            args: [noUsageAcpScript],
+            dataDir: noUsageData,
+            homeDir: noUsageHome,
+            workspaceDir: path.join(noUsageData, 'acp-workspace'),
+            enableUsageCli: false
+        });
+        try {
+            const t1 = await noUsageBridge.runChatTurn({
+                conversationKey: 'char::999::no-usage',
+                messages: [
+                    { role: 'system', content: '设定' },
+                    { role: 'user', content: '第一句' }
+                ]
+            });
+            assert.equal(t1.usage.estimated, true);
+            assert.equal(t1.usage.prompt_tokens_details.cached_tokens, 0);
+
+            const t2 = await noUsageBridge.runChatTurn({
+                conversationKey: 'char::999::no-usage',
+                messages: [
+                    { role: 'system', content: '设定' },
+                    { role: 'user', content: '第一句' },
+                    { role: 'assistant', content: '第一轮回复内容' },
+                    { role: 'user', content: '第二句' }
+                ]
+            });
+            assert.equal(t2.sessionReused, true);
+            assert.equal(t2.usage.estimated, true);
+            assert.equal(t2.usage.cache_estimated, true);
+            assert.equal(t2.usage.prompt_tokens_details.cached_tokens, 2400);
+            assert.ok(t2.usage.prompt_tokens > 2400);
+        } finally {
+            await noUsageBridge.dispose();
+        }
     });
 } finally {
     await plugin.exit();

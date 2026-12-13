@@ -79,6 +79,8 @@ const normalizeLedgerRecord = (raw) => {
         totalTokens,
         contextUsed: nonNegInt(raw.contextUsed),
         contextSize: nonNegInt(raw.contextSize),
+        usageEstimated: Boolean(raw.usageEstimated),
+        cacheEstimated: Boolean(raw.cacheEstimated),
         durationMs: nonNegInt(raw.durationMs),
         status,
         errorCode: String(raw.errorCode || '').trim().slice(0, 64)
@@ -100,6 +102,7 @@ export const buildUsageDashboard = (records = [], { period = 'today', now = Date
     let resumedCalls = 0;
     let freshCalls = 0;
     let chunkedCalls = 0;
+    let estimatedCalls = 0;
     let inputTokens = 0;
     let cachedTokens = 0;
     let outputTokens = 0;
@@ -120,6 +123,7 @@ export const buildUsageDashboard = (records = [], { period = 'today', now = Date
         else freshCalls += 1;
 
         if ((Number(r.chunkCount) || 1) > 1) chunkedCalls += 1;
+        if (r.cacheEstimated || r.usageEstimated) estimatedCalls += 1;
 
         const inp = nonNegInt(r.inputTokens);
         const cached = nonNegInt(r.cachedTokens);
@@ -172,6 +176,7 @@ export const buildUsageDashboard = (records = [], { period = 'today', now = Date
         resumedCalls,
         freshCalls,
         chunkedCalls,
+        estimatedCalls,
         inputTokens,
         cachedTokens,
         outputTokens,

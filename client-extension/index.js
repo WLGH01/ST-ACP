@@ -236,6 +236,7 @@ if (!window.__ST_ACP_FETCH_PATCHED__) {
                 state.lastUsage = {
                     promptTokens,
                     cachedTokens,
+                    cacheEstimated: Boolean(usage?.cache_estimated || usage?.estimated),
                     hitRatePct: Math.round((cachedTokens / promptTokens) * 1000) / 10
                 };
                 renderAllPanels();
@@ -806,7 +807,7 @@ const buildMetaParts = () => {
     const parts = [];
     if (state.runtimeName) parts.push(`<code>${escapeHtml(state.runtimeName)} ${escapeHtml(state.runtimeVersion)}</code>`);
     if (state.lastSessionId) parts.push(`会话 <code>${escapeHtml(state.lastSessionId.slice(0, 10))}</code> · ${state.lastSessionReused ? '已复用' : '新会话'}`);
-    if (state.lastUsage) parts.push(`命中率 <b>${escapeHtml(state.lastUsage.hitRatePct)}%</b>`);
+    if (state.lastUsage) parts.push(`命中率 <b>${state.lastUsage.cacheEstimated ? '~' : ''}${escapeHtml(state.lastUsage.hitRatePct)}%</b>`);
     if (state.lastContextUsage?.size > 0) parts.push(`上下文 ${escapeHtml(formatCompactTokens(state.lastContextUsage.used))}/${escapeHtml(formatCompactTokens(state.lastContextUsage.size))}`);
     if (state.lastChunkCount > 1) parts.push(`分片 ${escapeHtml(state.lastChunkCount)} 段`);
     return parts;
@@ -975,8 +976,8 @@ const renderConsoleUsageTabHtml = () => {
         <div class="st-acp-kpi-grid">
             <div class="st-acp-kpi-card">
                 <div class="st-acp-kpi-label">前缀缓存命中率</div>
-                <div class="st-acp-kpi-value is-accent">${escapeHtml(s.cacheHitRatePct)}%</div>
-                <div class="st-acp-kpi-sub">已省 ${escapeHtml(formatCompactTokens(s.cachedTokens))} · 新输入 ${escapeHtml(formatCompactTokens(s.inputTokens))}</div>
+                <div class="st-acp-kpi-value is-accent">${s.estimatedCalls > 0 ? '~' : ''}${escapeHtml(s.cacheHitRatePct)}%</div>
+                <div class="st-acp-kpi-sub">已省 ${escapeHtml(formatCompactTokens(s.cachedTokens))} · 新输入 ${escapeHtml(formatCompactTokens(s.inputTokens))}${s.estimatedCalls > 0 ? ' · 含估算' : ''}</div>
             </div>
             <div class="st-acp-kpi-card">
                 <div class="st-acp-kpi-label">总 Token 消耗</div>
@@ -1106,7 +1107,7 @@ const renderConsoleDetailsTabHtml = () => {
                                 </td>
                                 <td><span class="st-acp-mini-badge mode-${escapeHtml(r.sessionMode)}">${escapeHtml(modeLabel(r))}</span></td>
                                 <td class="st-acp-mono">${escapeHtml(formatCompactTokens(r.inputTokens))} / <b class="st-acp-pct-cell">${escapeHtml(formatCompactTokens(r.cachedTokens))}</b> / ${escapeHtml(formatCompactTokens(r.outputTokens))}</td>
-                                <td class="st-acp-pct-cell">${r.cacheHitRatePct}%</td>
+                                <td class="st-acp-pct-cell" title="${r.cacheEstimated ? 'ACP 未返回缓存字段，已按会话前缀本地估算' : 'ACP 原生返回'}">${r.cacheEstimated ? '~' : ''}${r.cacheHitRatePct}%</td>
                                 <td class="st-acp-mono">${escapeHtml(formatDurationMs(r.durationMs))}</td>
                                 <td>${statusBadge(r)}</td>
                             </tr>

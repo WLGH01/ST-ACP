@@ -175,6 +175,8 @@ const buildLedgerPayload = ({
         totalTokens,
         contextUsed: Number(ctx?.used || 0) || 0,
         contextSize: Number(ctx?.size || 0) || 0,
+        usageEstimated: Boolean(u?.estimated),
+        cacheEstimated: Boolean(u?.cache_estimated || u?.estimated),
         durationMs: Math.max(0, Date.now() - startedAt),
         status,
         errorCode: String(errorCode || '')

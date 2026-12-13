@@ -18,10 +18,10 @@ import crypto from 'node:crypto';
 import {
     ACP_PROMPT_TOO_LARGE_ERROR_CODE,
     computeNextConfirmedPrefix,
-    normalizeAcpUsage,
     planAcpPromptChunks,
     planAcpTurn,
-    resolveAcpModelAndThought
+    resolveAcpModelAndThought,
+    resolveTurnUsage
 } from './acp-message-adapter.mjs';
 
 const PROTOCOL_VERSION = 1;
@@ -533,6 +533,7 @@ export class AcpRuntimeBridge {
                     confirmedPrefixHash: String(rec.confirmedPrefixHash || ''),
                     sentSystemNoteHashes: new Set(hashes),
                     reuseTurnsSinceTrailingRefresh: Number(rec.reuseTurnsSinceTrailingRefresh) || 0,
+                    lastContextUsed: Number(rec.lastContextUsed) || 0,
                     updatedAt: Number(rec.updatedAt) || now,
                     busy: false,
                     needsResume: true
@@ -572,6 +573,7 @@ export class AcpRuntimeBridge {
                 confirmedPrefixHash: entry.confirmedPrefixHash,
                 sentSystemNoteHashes: hashes,
                 reuseTurnsSinceTrailingRefresh: Number(entry.reuseTurnsSinceTrailingRefresh) || 0,
+                lastContextUsed: Number(entry.lastContextUsed) || 0,
                 updatedAt: Number(entry.updatedAt) || now
             };
         }
@@ -1458,12 +1460,14 @@ export class AcpRuntimeBridge {
                     activeThoughtLevel = created.thoughtLevel;
                 }
 
+                const previousContextUsed = sessionReused ? (Number(existing?.lastContextUsed) || 0) : 0;
+                const confirmedPrefixCountForEstimate = sessionReused ? (existing?.confirmedPrefixCount || 0) : 0;
                 const sessionEntry = {
                     sessionId,
                     systemHash: currentPlan.systemHash,
                     modelId: activeModelId,
                     thoughtLevel: activeThoughtLevel,
-                    confirmedPrefixCount: sessionReused ? (existing?.confirmedPrefixCount || 0) : 0,
+                    confirmedPrefixCount: confirmedPrefixCountForEstimate,
                     confirmedPrefixHash: sessionReused ? (existing?.confirmedPrefixHash || '') : '',
                     sentSystemNoteHashes: sessionReused
                         ? (existing?.sentSystemNoteHashes instanceof Set
@@ -1471,6 +1475,7 @@ export class AcpRuntimeBridge {
                             : new Set(existing?.sentSystemNoteHashes || []))
                         : new Set(),
                     reuseTurnsSinceTrailingRefresh: sessionReused ? (Number(existing?.reuseTurnsSinceTrailingRefresh) || 0) : 0,
+                    lastContextUsed: previousContextUsed,
                     updatedAt: Date.now(),
                     busy: true,
                     needsResume: false
@@ -1638,7 +1643,17 @@ export class AcpRuntimeBridge {
                             this.sessions.delete(key);
                             this._persistSessions().catch(() => {});
                             await this._closeSessionQuietly(sessionId);
-                            const partialUsage = normalizeAcpUsage(res?.usage);
+                            const partialUsage = resolveTurnUsage({
+                                rawUsage: res?.usage,
+                                sessionReused,
+                                previousContextUsed,
+                                systemPrompt: currentPlan.systemPrompt,
+                                sessionSystemPrompt: currentPlan.sessionSystemPrompt,
+                                promptBlocks: currentPlan.promptBlocks,
+                                prefixEntries: currentPlan.dialogueEntries.slice(0, confirmedPrefixCountForEstimate),
+                                outputText: fullText,
+                                reasoningText: fullReasoning
+                            });
                             const abortErr = new Error('已停止生成');
                             abortErr.name = 'AbortError';
                             abortErr.cancelled = true;
@@ -1679,7 +1694,17 @@ export class AcpRuntimeBridge {
                     }
 
                     const stopReason = String(promptResult?.stopReason || 'end_turn');
-                    const usage = normalizeAcpUsage(promptResult?.usage);
+                    const usage = resolveTurnUsage({
+                        rawUsage: promptResult?.usage,
+                        sessionReused,
+                        previousContextUsed,
+                        systemPrompt: currentPlan.systemPrompt,
+                        sessionSystemPrompt: currentPlan.sessionSystemPrompt,
+                        promptBlocks: currentPlan.promptBlocks,
+                        prefixEntries: currentPlan.dialogueEntries.slice(0, confirmedPrefixCountForEstimate),
+                        outputText: fullText,
+                        reasoningText: fullReasoning
+                    });
                     if (usage) onEvent?.({ type: 'usage', usage });
 
                     if (key.startsWith('aux::')) {
@@ -1697,6 +1722,9 @@ export class AcpRuntimeBridge {
                             ? currentPlan.sentSystemNoteHashes
                             : new Set(currentPlan.sentSystemNoteHashes || []);
                         sessionEntry.reuseTurnsSinceTrailingRefresh = Number(currentPlan.reuseTurnsSinceTrailingRefresh) || 0;
+                        sessionEntry.lastContextUsed = Number(lastContextUsage?.used)
+                            || ((Number(usage?.prompt_tokens || 0) + Number(usage?.completion_tokens || 0)))
+                            || previousContextUsed;
                         sessionEntry.updatedAt = Date.now();
                         sessionEntry.busy = false;
                         sessionEntry.needsResume = false;

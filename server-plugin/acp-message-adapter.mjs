@@ -490,6 +490,54 @@ export const computeNextConfirmedPrefix = ({ dialogueEntries, assistantText, ass
     };
 };
 
+const CJK_CHAR_RE = /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/g;
+
+/**
+ * 轻量估算文本 Token 数（仅在 ACP 未返回 usage 时作兜底）。
+ * @param {string} text
+ * @returns {number}
+ */
+export const estimateAcpTokens = (text) => {
+    const raw = String(text || '');
+    if (!raw.trim()) return 0;
+    const cjkMatches = raw.match(CJK_CHAR_RE);
+    const cjkCount = cjkMatches ? cjkMatches.length : 0;
+    const otherCount = Math.max(0, raw.length - cjkCount);
+    return Math.max(1, Math.round(cjkCount * 0.85 + otherCount * 0.25));
+};
+
+const estimateBlocksTokens = (blocks = []) => {
+    if (!Array.isArray(blocks)) return 0;
+    let total = 0;
+    for (const block of blocks) {
+        if (block?.type === 'text' && typeof block.text === 'string') {
+            total += estimateAcpTokens(block.text);
+        } else if (block?.type === 'image') {
+            total += 256;
+        }
+    }
+    return total;
+};
+
+const estimatePrefixTokens = ({ systemPrompt = '', sessionSystemPrompt = '', prefixEntries = [] } = {}) => {
+    let total = estimateAcpTokens(systemPrompt) + estimateAcpTokens(sessionSystemPrompt);
+    if (Array.isArray(prefixEntries)) {
+        for (const entry of prefixEntries) {
+            if (!entry) continue;
+            total += estimateAcpTokens(entry.text || '');
+            if (Array.isArray(entry.precedingSystemNotes)) {
+                for (const note of entry.precedingSystemNotes) {
+                    total += estimateAcpTokens(note?.text || '');
+                }
+            }
+            if (Array.isArray(entry.images) && entry.images.length) {
+                total += entry.images.length * 256;
+            }
+        }
+    }
+    return total;
+};
+
 export const normalizeAcpUsage = (usage) => {
     if (!usage || typeof usage !== 'object') return null;
     const inputTokens = Number(usage.inputTokens ?? usage.input_tokens ?? 0) || 0;
@@ -510,6 +558,87 @@ export const normalizeAcpUsage = (usage) => {
         completion_tokens_details: {
             reasoning_tokens: thoughtTokens
         }
+    };
+};
+
+/**
+ * 解析本轮 ACP 用量：优先使用 ACP 原生返回；若 ACP 未返回 usage 或复用会话时未返回 cachedReadTokens，
+ * 则基于上下文占用（usage_update）或会话前缀文本进行本地估算兜底。
+ */
+export const resolveTurnUsage = ({
+    rawUsage = null,
+    sessionReused = false,
+    previousContextUsed = 0,
+    systemPrompt = '',
+    sessionSystemPrompt = '',
+    promptBlocks = [],
+    prefixEntries = [],
+    outputText = '',
+    reasoningText = ''
+} = {}) => {
+    const normalized = normalizeAcpUsage(rawUsage);
+    const prevUsed = Math.max(0, Math.round(Number(previousContextUsed) || 0));
+
+    if (normalized) {
+        const rawCached = Number(normalized.prompt_tokens_details?.cached_tokens || 0) || 0;
+        if (!sessionReused || rawCached > 0) {
+            return normalized;
+        }
+        const estimatedCached = prevUsed > 0
+            ? prevUsed
+            : estimatePrefixTokens({ systemPrompt, sessionSystemPrompt, prefixEntries });
+        if (estimatedCached <= 0) {
+            return normalized;
+        }
+        const rawInput = Math.max(0, Number(normalized.prompt_tokens || 0) - rawCached);
+        const estimatedDelta = estimateBlocksTokens(promptBlocks);
+        const uncachedInput = rawInput >= estimatedCached
+            ? Math.max(0, rawInput - estimatedCached)
+            : (rawInput > 0 ? rawInput : estimatedDelta);
+        const outputTokens = Number(normalized.completion_tokens || 0) || 0;
+        const thoughtTokens = Number(normalized.completion_tokens_details?.reasoning_tokens || 0) || 0;
+        const promptTokens = uncachedInput + estimatedCached;
+        return {
+            prompt_tokens: promptTokens,
+            completion_tokens: outputTokens,
+            total_tokens: Math.max(Number(normalized.total_tokens || 0), promptTokens + outputTokens + thoughtTokens),
+            prompt_tokens_details: {
+                cached_tokens: estimatedCached
+            },
+            completion_tokens_details: {
+                reasoning_tokens: thoughtTokens
+            },
+            cache_estimated: true
+        };
+    }
+
+    const deltaInputTokens = estimateBlocksTokens(promptBlocks);
+    const outputTokens = estimateAcpTokens(outputText);
+    const thoughtTokens = estimateAcpTokens(reasoningText);
+    const cachedTokens = sessionReused
+        ? (prevUsed > 0 ? prevUsed : estimatePrefixTokens({ systemPrompt, sessionSystemPrompt, prefixEntries }))
+        : 0;
+    const uncachedInput = sessionReused
+        ? deltaInputTokens
+        : deltaInputTokens + estimateAcpTokens(sessionSystemPrompt);
+
+    if (!uncachedInput && !cachedTokens && !outputTokens && !thoughtTokens) {
+        return null;
+    }
+
+    const promptTokens = uncachedInput + cachedTokens;
+    return {
+        prompt_tokens: promptTokens,
+        completion_tokens: outputTokens,
+        total_tokens: promptTokens + outputTokens + thoughtTokens,
+        prompt_tokens_details: {
+            cached_tokens: cachedTokens
+        },
+        completion_tokens_details: {
+            reasoning_tokens: thoughtTokens
+        },
+        estimated: true,
+        ...(cachedTokens > 0 ? { cache_estimated: true } : {})
     };
 };
 

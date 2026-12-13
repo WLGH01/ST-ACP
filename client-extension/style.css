@@ -397,6 +397,10 @@
     padding: 16px;
 }
 
+.st-acp-modal-backdrop.is-top {
+    z-index: 10000;
+}
+
 .st-acp-modal-card {
     width: min(720px, 96vw);
     max-height: 90vh;

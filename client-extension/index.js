@@ -582,7 +582,7 @@ const openRolloverModal = ({
     closeRolloverModal();
     const overlay = document.createElement('div');
     overlay.id = 'st_acp_rollover_modal';
-    overlay.className = 'st-acp-modal-backdrop';
+    overlay.className = 'st-acp-modal-backdrop is-top';
     overlay.innerHTML = `
         <div class="st-acp-modal-card">
             <div class="st-acp-modal-header">
@@ -1525,11 +1525,14 @@ const mountUi = () => {
         extMenu.appendChild(item);
     }
 
-    // 4. ESC 关闭控制台弹窗
+    // 4. ESC 优先关闭顶层前情总结弹窗，再关闭控制台弹窗
     if (!document.body.dataset.stAcpEscBound) {
         document.body.dataset.stAcpEscBound = '1';
         document.addEventListener('keydown', (ev) => {
-            if (ev.key === 'Escape' && state.consoleOpen) {
+            if (ev.key !== 'Escape') return;
+            if (document.getElementById('st_acp_rollover_modal')) {
+                closeRolloverModal();
+            } else if (state.consoleOpen) {
                 closeConsoleModal();
             }
         });

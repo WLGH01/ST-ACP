@@ -1889,6 +1889,54 @@ rl.on('line', (line) => {
         assert.ok(realText2.includes('动态触发世界书 B：向阳路小区夜市开放'), '前置新增动态世界书应增量下发');
         assert.ok(realText2.includes('Depth-2 动态提醒：注意主角当前体力正常'), '历史中段新增 Depth-N 系统注记不得被静默丢弃');
         assert.ok(!realText2.includes('角色卡设定与常驻世界书 A'), '未变动的常驻世界书不应重复下发');
+
+        // 6) 长 Depth-0 世界书在 balanced 模式下不得因单段 <= 900 字被切碎重发，仅发送新增动态世界书与核心锚点
+        const longDepth0WbTurn1 = [
+            '# 世界观概况与社会规则',
+            '第一段较长背景设定：' + '背景说明。'.repeat(220),
+            '第二段短规则：但无论如何，这是一条不超过九百字的静态世界书短段落。',
+            '第三段短规则：另一条不超过九百字的法律地位与权利归属说明。',
+            '<FORMAT>请严格输出标准正文与状态栏。</FORMAT>'
+        ].join('\n\n');
+        const wbPlan1 = planAcpTurn({
+            messages: [
+                { role: 'system', content: '顶层预设' },
+                { role: 'user', content: '开始' },
+                { role: 'system', content: longDepth0WbTurn1 }
+            ],
+            previousSession: null,
+            trailingDedupMode: 'balanced'
+        });
+        const wbNext = computeNextConfirmedPrefix({
+            dialogueEntries: wbPlan1.dialogueEntries,
+            assistantText: '第一轮回复正文。'
+        });
+        const wbSess = {
+            sessionId: 'sess-wb-balanced-1',
+            systemHash: wbPlan1.systemHash,
+            leadingSystemHashes: wbPlan1.leadingSystemHashes,
+            rolloverMarkerDigest: wbPlan1.rolloverMarkerDigest,
+            sentSystemNoteHashes: wbPlan1.sentSystemNoteHashes,
+            ...wbNext
+        };
+        const longDepth0WbTurn2 = `${longDepth0WbTurn1}\n\n# 组织档案: 面影馆\n本轮新触发的动态世界书条目。`;
+        const wbPlan2 = planAcpTurn({
+            messages: [
+                { role: 'system', content: '顶层预设' },
+                { role: 'user', content: '开始' },
+                { role: 'assistant', content: '第一轮回复正文。' },
+                { role: 'user', content: '继续' },
+                { role: 'system', content: longDepth0WbTurn2 }
+            ],
+            previousSession: wbSess,
+            trailingDedupMode: 'balanced'
+        });
+        assert.equal(wbPlan2.mode, 'reuse');
+        const wbText2 = wbPlan2.promptBlocks[0].text;
+        assert.ok(!wbText2.includes('第二段短规则：但无论如何'), 'balanced 模式下长世界书内的已发送短段落不应重复下发');
+        assert.ok(!wbText2.includes('第三段短规则：另一条不超过九百字'), 'balanced 模式下长世界书内的已发送短段落不应重复下发');
+        assert.ok(wbText2.includes('# 组织档案: 面影馆'), '本轮新触发的动态世界书条目应完整下发');
+        assert.ok(wbText2.includes('<FORMAT>请严格输出标准正文与状态栏。</FORMAT>'), 'balanced 模式下核心锚点段仍应保留');
     });
 } finally {
     await plugin.exit();

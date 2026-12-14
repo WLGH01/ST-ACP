@@ -580,9 +580,16 @@ const takeUnseenSystemNotes = (notes, seenHashes, { mode = 'off', forceRefresh =
             out.push(clean);
             continue;
         }
+        // 参考 RPHub：仅当整条注记本身为短尾注（<= 900 字）时在 balanced 下整条保活；
+        // 长世界书 / 合并 Post-History 块绝不按单个短段落豁免，避免静态世界书被切碎后每轮重发。
+        if (mode === 'balanced' && clean.length <= BALANCED_SHORT_ANCHOR_MAX_CHARS) {
+            for (const p of paragraphs) recordBlockHashes(p, seenHashes);
+            out.push(clean);
+            continue;
+        }
         const kept = [];
         for (const p of paragraphs) {
-            if (mode === 'balanced' && isProtectedShortTailAnchor(p)) {
+            if (mode === 'balanced' && CORE_TAIL_ANCHOR_RE.test(p)) {
                 recordBlockHashes(p, seenHashes);
                 kept.push(p);
                 continue;

@@ -1375,6 +1375,217 @@ rl.on('line', (line) => {
             await noUsageBridge.dispose();
         }
     });
+
+    await checkAsync('缓存复用回归：example system name 污染、动态世界书/时间宏、正则清洗与 Swipe 区分', async () => {
+        // 1) 端到端：payload 含 char_name 且 system 示例消息带 name，但真实 assistant 对话不带 name，仍应命中复用
+        const nameBugEvents = [];
+        const nameBugFetch = createStAcpFetchInterceptor({
+            originalFetch: baseFetch,
+            getConversationKey: () => 'char::401::example-name-regression',
+            getChatLabel: () => '示例名回归测试',
+            getAssistantName: () => '星澜',
+            onSessionEvent: (ev) => nameBugEvents.push(ev)
+        });
+
+        await (await nameBugFetch('/api/backends/chat-completions/generate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                chat_completion_source: 'custom',
+                custom_url: ACP_SENTINEL_URL,
+                model: 'gemini-4-neon-high',
+                char_name: '星澜',
+                stream: false,
+                messages: [
+                    { role: 'system', content: '核心主预设：这是一个奇幻冒险故事，遵循细腻叙事与角色一致性。' },
+                    { role: 'system', name: 'example_user', content: '示例用户发言' },
+                    { role: 'system', name: 'example_assistant', content: '示例角色发言' },
+                    { role: 'user', content: '推开酒馆大门' }
+                ]
+            })
+        })).json();
+
+        await (await nameBugFetch('/api/backends/chat-completions/generate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                chat_completion_source: 'custom',
+                custom_url: ACP_SENTINEL_URL,
+                model: 'gemini-4-neon-high',
+                char_name: '星澜',
+                stream: false,
+                messages: [
+                    { role: 'system', content: '核心主预设：这是一个奇幻冒险故事，遵循细腻叙事与角色一致性。' },
+                    { role: 'system', name: 'example_user', content: '示例用户发言' },
+                    { role: 'system', name: 'example_assistant', content: '示例角色发言' },
+                    { role: 'user', content: '推开酒馆大门' },
+                    { role: 'assistant', content: '你好，旅人！欢迎来到酒馆。' },
+                    { role: 'user', content: '点一杯麦酒' }
+                ]
+            })
+        })).json();
+
+        assert.equal(nameBugEvents[0].reused, false);
+        assert.equal(nameBugEvents[1].reused, true, 'system 示例消息带 name 或 payload 含 char_name 时不得污染无 name 的 assistant 哈希');
+
+        // 2) 纯函数：前置 leadingSystem 动态触发世界书条目 -> 复用会话并增量注入新世界书；大幅切换预设 -> 重建 fresh
+        const baseSys = '主预设核心设定：' + '这是一段稳定的长篇世界观与角色行为准则。'.repeat(12);
+        const turn1 = planAcpTurn({
+            messages: [
+                { role: 'system', content: baseSys },
+                { role: 'user', content: '走进小镇' }
+            ]
+        });
+        const rawAssistantReply = '<thinking>思考中</thinking>\n<content>小镇的石板路在雨后泛着微光，远处的铁匠铺传来清脆的打铁声，老板娘向你挥了挥手。</content>\n<details><summary>状态栏</summary>HP: 100</details>';
+        const next1 = computeNextConfirmedPrefix({
+            dialogueEntries: turn1.dialogueEntries,
+            assistantText: rawAssistantReply,
+            assistantName: '星澜'
+        });
+        const sess1 = {
+            sessionId: 'sess-cache-reg',
+            systemHash: turn1.systemHash,
+            leadingSystemHashes: turn1.leadingSystemHashes,
+            rolloverMarkerDigest: turn1.rolloverMarkerDigest,
+            sentSystemNoteHashes: turn1.sentSystemNoteHashes,
+            ...next1
+        };
+
+        // 第 2 轮：新增动态世界书条目 + 酒馆正则剥离了 <thinking>/<details>/<content> 标签并加上 "星澜: " 前缀
+        const turn2 = planAcpTurn({
+            messages: [
+                { role: 'system', content: baseSys },
+                { role: 'system', content: '【动态世界书·铁匠铺】老铁匠格伦擅长锻造附魔秘银武器。' },
+                { role: 'user', content: '走进小镇' },
+                { role: 'assistant', content: '星澜: 小镇的石板路在雨后泛着微光，远处的铁匠铺传来清脆的打铁声，老板娘向你挥了挥手。' },
+                { role: 'user', content: '去铁匠铺看看' }
+            ],
+            previousSession: sess1
+        });
+        assert.equal(turn2.mode, 'reuse', '动态世界书增量 + 正则清洗后的上一轮回复应命中复用');
+        assert.ok(turn2.promptBlocks[0].text.includes('老铁匠格伦'), '新触发的世界书应作为增量上下文附带发送');
+
+        // 3) 用户单次 Swipe 重抽最新 1 条回复（轻量分歧 <= 2）-> 复用会话保住前缀缓存，并通过 [Synced Dialogue] 同步新草稿
+        const turnSwipe = planAcpTurn({
+            messages: [
+                { role: 'system', content: baseSys },
+                { role: 'user', content: '走进小镇' },
+                { role: 'assistant', content: '暴风雪瞬间吞没了整座山谷，你在漆黑的洞穴中独自醒来，四周一片死寂。' },
+                { role: 'user', content: '点燃火把' }
+            ],
+            previousSession: sess1
+        });
+        assert.equal(turnSwipe.mode, 'reuse', '单次轻量 Swipe 分歧应复用会话并增量同步，避免销毁前缀缓存');
+        assert.ok(turnSwipe.promptBlocks[0].text.includes('[Synced Dialogue]'), '轻量分歧应注入 [Synced Dialogue] 对齐最新剧情');
+        assert.ok(turnSwipe.promptBlocks[0].text.includes('暴风雪瞬间吞没了整座山谷'));
+
+        // 4) max_context 滑动窗口裁掉最早楼层 + 行级 Diff（Markdown 表格单行变更只发变化行，不重发整表）
+        const tableTurn1 = planAcpTurn({
+            messages: [
+                { role: 'system', content: baseSys },
+                { role: 'user', content: '第一幕：出发' },
+                { role: 'assistant', content: '第一幕回复：整理行囊。' },
+                { role: 'user', content: '第二幕：入城' },
+                { role: 'system', content: '| 角色 | HP | 状态 |\n| --- | --- | --- |\n| 旅人 | 100 | 健康 |\n| 星澜 | 95 | 警戒 |' }
+            ],
+            trailingDedupMode: 'full'
+        });
+        const tableNext1 = computeNextConfirmedPrefix({
+            dialogueEntries: tableTurn1.dialogueEntries,
+            assistantText: '第二幕回复：抵达城门。'
+        });
+        const tableSess1 = {
+            sessionId: 'sess-window-diff',
+            systemHash: tableTurn1.systemHash,
+            leadingSystemHashes: tableTurn1.leadingSystemHashes,
+            rolloverMarkerDigest: tableTurn1.rolloverMarkerDigest,
+            sentSystemNoteHashes: tableTurn1.sentSystemNoteHashes,
+            ...tableNext1
+        };
+        const tableTurn2 = planAcpTurn({
+            messages: [
+                { role: 'system', content: baseSys },
+                // 模拟 max_context 滑窗裁掉了「第一幕：出发」与「第一幕回复」
+                { role: 'user', content: '第二幕：入城' },
+                { role: 'assistant', content: '第二幕回复：抵达城门。' },
+                { role: 'user', content: '第三幕：进酒馆' },
+                { role: 'system', content: '| 角色 | HP | 状态 |\n| --- | --- | --- |\n| 旅人 | 80 | 轻伤 |\n| 星澜 | 95 | 警戒 |' }
+            ],
+            previousSession: tableSess1,
+            trailingDedupMode: 'full'
+        });
+        assert.equal(tableTurn2.mode, 'reuse', 'max_context 滑动窗口裁掉早期楼层后应继续复用会话');
+        assert.equal(tableTurn2.reuseReason, 'sliding_window');
+        assert.ok(tableTurn2.promptBlocks[0].text.includes('| 旅人 | 80 | 轻伤 |'), '表格变化行应增量下发');
+        assert.ok(!tableTurn2.promptBlocks[0].text.includes('| 星澜 | 95 | 警戒 |'), '未变化的表格行不应重复下发');
+
+        // 5) 深度分歧（多轮历史整体被改写 > 2 条）-> 必须重建 fresh 会话
+        const deepDiv = planAcpTurn({
+            messages: [
+                { role: 'system', content: baseSys },
+                { role: 'user', content: '完全改写的旧一幕' },
+                { role: 'assistant', content: '完全改写的旧一幕回复' },
+                { role: 'user', content: '完全改写的旧二幕' },
+                { role: 'assistant', content: '完全改写的旧二幕回复' },
+                { role: 'user', content: '继续' }
+            ],
+            previousSession: tableSess1
+        });
+        assert.equal(deepDiv.mode, 'fresh', '深度历史分歧（>2条）应安全重建 fresh 会话');
+
+        // 6) 单个大段 leadingSystem 中仅微调一行时间宏 -> 仍按行级重叠度复用会话，且仅增量下发变化行
+        const singleBlockSys1 = [
+            '主预设规则一：严格遵循角色设定与世界观一致性。',
+            '主预设规则二：保持细腻的感官描写与对话张力。',
+            '主预设规则三：不得代替用户决定行动或心理独白。',
+            '当前时间：2026-12-14 11:30'
+        ].join('\n');
+        const singleBlockSys2 = [
+            '主预设规则一：严格遵循角色设定与世界观一致性。',
+            '主预设规则二：保持细腻的感官描写与对话张力。',
+            '主预设规则三：不得代替用户决定行动或心理独白。',
+            '当前时间：2026-12-14 11:31'
+        ].join('\n');
+        const sbTurn1 = planAcpTurn({
+            messages: [
+                { role: 'system', content: singleBlockSys1 },
+                { role: 'user', content: '查看怀表' }
+            ]
+        });
+        const sbNext1 = computeNextConfirmedPrefix({ dialogueEntries: sbTurn1.dialogueEntries, assistantText: '指针指向十一点半。' });
+        const sbTurn2 = planAcpTurn({
+            messages: [
+                { role: 'system', content: singleBlockSys2 },
+                { role: 'user', content: '查看怀表' },
+                { role: 'assistant', content: '指针指向十一点半。' },
+                { role: 'user', content: '一分钟后呢' }
+            ],
+            previousSession: {
+                sessionId: 'sess-single-block-macro',
+                systemHash: sbTurn1.systemHash,
+                leadingSystemHashes: sbTurn1.leadingSystemHashes,
+                rolloverMarkerDigest: sbTurn1.rolloverMarkerDigest,
+                sentSystemNoteHashes: sbTurn1.sentSystemNoteHashes,
+                ...sbNext1
+            }
+        });
+        assert.equal(sbTurn2.mode, 'reuse', '单大段 leadingSystem 仅微调一行时间宏时应保持复用');
+        assert.ok(sbTurn2.promptBlocks[0].text.includes('当前时间：2026-12-14 11:31'));
+        assert.ok(!sbTurn2.promptBlocks[0].text.includes('主预设规则一'), '未变动的静态规则行不应随时间宏微调重发');
+
+        // 7) 用户大幅切换预设 -> 必须重建 fresh 会话
+        const turnNewPreset = planAcpTurn({
+            messages: [
+                { role: 'system', content: '全新科幻赛博朋克预设：2099 年的新东京霓虹闪烁，完全不同的规则体系。' },
+                { role: 'user', content: '走进小镇' },
+                { role: 'assistant', content: rawAssistantReply },
+                { role: 'user', content: '继续' }
+            ],
+            previousSession: sess1
+        });
+        assert.equal(turnNewPreset.mode, 'fresh', '大幅切换预设时应安全重建 fresh 会话');
+        assert.equal(turnNewPreset.reuseReason, 'system_changed');
+    });
 } finally {
     await plugin.exit();
     await new Promise((resolve) => server.close(resolve));

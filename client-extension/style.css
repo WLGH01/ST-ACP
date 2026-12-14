@@ -121,12 +121,14 @@
 
 .st-acp-login-box .st-acp-code-row {
     display: flex;
+    flex-wrap: wrap;
     gap: 6px;
     align-items: center;
 }
 
 .st-acp-login-box input.text_pole {
-    flex: 1;
+    flex: 1 1 180px;
+    min-width: 0;
     margin: 0;
     font-family: monospace;
     font-size: 0.85em;
@@ -134,7 +136,7 @@
 
 .st-acp-quota-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
     gap: 6px;
     margin: 6px 0;
 }
@@ -356,7 +358,7 @@
 
 .st-acp-rollover-inputs {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr));
     gap: 8px;
     margin-top: 8px;
     font-size: 0.82em;
@@ -396,12 +398,23 @@
 .st-acp-modal-backdrop {
     position: fixed;
     inset: 0;
+    width: 100%;
+    height: 100vh;
+    height: 100dvh;
     z-index: 9999;
     background: rgba(0, 0, 0, 0.65);
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 16px;
+    padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+    box-sizing: border-box;
+    overscroll-behavior: contain;
+}
+
+.st-acp-modal-backdrop *,
+.st-acp-modal-backdrop *::before,
+.st-acp-modal-backdrop *::after {
+    box-sizing: border-box;
 }
 
 .st-acp-modal-backdrop.is-top {
@@ -409,8 +422,9 @@
 }
 
 .st-acp-modal-card {
-    width: min(720px, 96vw);
-    max-height: 90vh;
+    width: 100%;
+    max-width: 720px;
+    max-height: 100%;
     overflow: auto;
     border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2));
     border-radius: 12px;
@@ -443,8 +457,10 @@
 }
 
 .st-acp-console-card {
-    width: min(920px, 96vw);
-    max-height: 88vh;
+    width: 100%;
+    max-width: 920px;
+    max-height: min(88vh, 100%);
+    max-height: min(88dvh, 100%);
     padding: 0;
     overflow: hidden;
     gap: 0;
@@ -454,8 +470,9 @@
 }
 
 .st-acp-console-header {
+    flex: none;
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
@@ -464,13 +481,20 @@
     background: rgba(15, 23, 42, 0.55);
 }
 
+.st-acp-console-header .st-acp-title-row {
+    min-width: 0;
+    flex: 1;
+}
+
 .st-acp-console-tabs {
+    flex: none;
     display: flex;
     gap: 6px;
     padding: 8px 16px 0;
     border-bottom: 1px solid rgba(255, 255, 255, 0.1);
     background: rgba(15, 23, 42, 0.35);
     overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
 }
 
 .st-acp-tab-btn {
@@ -506,8 +530,11 @@
 .st-acp-console-body {
     padding: 14px 16px;
     overflow-y: auto;
-    flex: 1;
+    overflow-x: hidden;
+    flex: 1 1 auto;
     min-height: 0;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
 }
 
 .st-acp-console-toolbar {
@@ -566,6 +593,7 @@
 }
 
 .st-acp-section-box {
+    min-width: 0;
     margin-top: 12px;
     padding: 10px 12px;
     border-radius: 10px;
@@ -652,9 +680,17 @@
     margin-top: 12px;
 }
 
+.st-acp-table-scroll {
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+}
+
 .st-acp-table-wrap {
     max-height: 56vh;
+    max-height: 56dvh;
     overflow: auto;
+    -webkit-overflow-scrolling: touch;
     border: 1px solid rgba(255, 255, 255, 0.1);
     border-radius: 10px;
     background: rgba(0, 0, 0, 0.2);
@@ -753,4 +789,152 @@
     opacity: 0.65;
     font-size: 0.84em;
     padding: 12px 6px;
+}
+
+/* Mobile responsive adjustments for console & modal dialogs */
+@media screen and (max-width: 768px) {
+    .st-acp-modal-backdrop {
+        padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+    }
+
+    .st-acp-modal-card {
+        max-width: 100%;
+        padding: 12px;
+        border-radius: 10px;
+    }
+
+    .st-acp-modal-textarea {
+        min-height: 180px;
+    }
+
+    .st-acp-console-card {
+        width: 100%;
+        max-width: 100%;
+        height: 100%;
+        max-height: 100%;
+        padding: 0;
+        border-radius: 10px;
+    }
+
+    .st-acp-console-header {
+        align-items: flex-start;
+        padding: 10px 12px;
+        gap: 6px;
+    }
+
+    .st-acp-console-header .st-acp-title-row {
+        font-size: 0.94em;
+        gap: 5px;
+    }
+
+    .st-acp-console-tabs {
+        padding: 6px 8px 0;
+        gap: 4px;
+    }
+
+    .st-acp-tab-btn {
+        flex: 1 1 0;
+        justify-content: center;
+        padding: 8px 6px;
+        font-size: 0.84em;
+        gap: 4px;
+    }
+
+    .st-acp-console-body {
+        padding: 10px 12px;
+    }
+
+    .st-acp-console-toolbar {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 8px;
+        margin-bottom: 10px;
+    }
+
+    .st-acp-period-seg {
+        display: grid;
+        width: 100%;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+
+    .st-acp-console-toolbar .st-acp-actions {
+        justify-content: flex-end;
+    }
+
+    .st-acp-kpi-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+    }
+
+    .st-acp-kpi-card {
+        min-width: 0;
+        padding: 8px 10px;
+    }
+
+    .st-acp-kpi-value {
+        font-size: 1.12em;
+        word-break: break-word;
+    }
+
+    .st-acp-kpi-sub {
+        font-size: 0.74em;
+        line-height: 1.35;
+    }
+
+    .st-acp-section-box {
+        margin-top: 10px;
+        padding: 9px 10px;
+    }
+
+    .st-acp-comp-legend {
+        gap: 6px 10px;
+        font-size: 0.76em;
+    }
+
+    .st-acp-rank-grid {
+        grid-template-columns: 1fr;
+        gap: 8px;
+        margin-top: 10px;
+    }
+
+    .st-acp-table-wrap {
+        max-height: 58vh;
+        max-height: 58dvh;
+    }
+
+    .st-acp-table {
+        font-size: 0.78em;
+    }
+
+    .st-acp-table th,
+    .st-acp-table td {
+        padding: 5px 6px;
+    }
+
+    .st-acp-cell-main {
+        max-width: 130px;
+    }
+
+    .st-acp-actions select.text_pole {
+        width: 100%;
+        min-width: 0;
+    }
+
+    .st-acp-inline-input {
+        flex-wrap: wrap;
+        gap: 6px;
+    }
+}
+
+@media screen and (max-width: 380px) {
+    .st-acp-tab-btn {
+        font-size: 0.8em;
+        padding: 7px 4px;
+    }
+}
+
+@media screen and (max-width: 340px) {
+    .st-acp-kpi-grid {
+        grid-template-columns: 1fr;
+    }
 }

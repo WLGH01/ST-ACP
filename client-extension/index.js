@@ -1028,37 +1028,41 @@ const renderConsoleUsageTabHtml = () => {
             <div class="st-acp-section-box" style="margin-top:0;">
                 <div class="st-acp-rollover-head"><b>按模型统计</b></div>
                 ${byModel.length ? `
-                    <table class="st-acp-table">
-                        <thead><tr><th>模型</th><th>次数</th><th>总量</th><th>命中率</th></tr></thead>
-                        <tbody>
-                            ${byModel.map(m => `
-                                <tr>
-                                    <td title="${escapeHtml(m.modelId)}"><code>${escapeHtml(m.modelId)}</code></td>
-                                    <td>${m.calls}</td>
-                                    <td>${escapeHtml(formatCompactTokens(m.totalTokens))}</td>
-                                    <td class="st-acp-pct-cell">${m.cacheHitRatePct}%</td>
-                                </tr>
-                            `).join('')}
-                        </tbody>
-                    </table>
+                    <div class="st-acp-table-scroll">
+                        <table class="st-acp-table">
+                            <thead><tr><th>模型</th><th>次数</th><th>总量</th><th>命中率</th></tr></thead>
+                            <tbody>
+                                ${byModel.map(m => `
+                                    <tr>
+                                        <td title="${escapeHtml(m.modelId)}"><code>${escapeHtml(m.modelId)}</code></td>
+                                        <td>${m.calls}</td>
+                                        <td>${escapeHtml(formatCompactTokens(m.totalTokens))}</td>
+                                        <td class="st-acp-pct-cell">${m.cacheHitRatePct}%</td>
+                                    </tr>
+                                `).join('')}
+                            </tbody>
+                        </table>
+                    </div>
                 ` : '<div class="st-acp-empty-hint">该时间段暂无模型调用记录</div>'}
             </div>
             <div class="st-acp-section-box" style="margin-top:0;">
                 <div class="st-acp-rollover-head"><b>按对话统计</b></div>
                 ${byChat.length ? `
-                    <table class="st-acp-table">
-                        <thead><tr><th>对话</th><th>次数</th><th>总量</th><th>命中率</th></tr></thead>
-                        <tbody>
-                            ${byChat.map(c => `
-                                <tr>
-                                    <td title="${escapeHtml(c.chatLabel)}">${escapeHtml(c.chatLabel)}</td>
-                                    <td>${c.calls}</td>
-                                    <td>${escapeHtml(formatCompactTokens(c.totalTokens))}</td>
-                                    <td class="st-acp-pct-cell">${c.cacheHitRatePct}%</td>
-                                </tr>
-                            `).join('')}
-                        </tbody>
-                    </table>
+                    <div class="st-acp-table-scroll">
+                        <table class="st-acp-table">
+                            <thead><tr><th>对话</th><th>次数</th><th>总量</th><th>命中率</th></tr></thead>
+                            <tbody>
+                                ${byChat.map(c => `
+                                    <tr>
+                                        <td title="${escapeHtml(c.chatLabel)}">${escapeHtml(c.chatLabel)}</td>
+                                        <td>${c.calls}</td>
+                                        <td>${escapeHtml(formatCompactTokens(c.totalTokens))}</td>
+                                        <td class="st-acp-pct-cell">${c.cacheHitRatePct}%</td>
+                                    </tr>
+                                `).join('')}
+                            </tbody>
+                        </table>
+                    </div>
                 ` : '<div class="st-acp-empty-hint">该时间段暂无对话记录</div>'}
             </div>
         </div>

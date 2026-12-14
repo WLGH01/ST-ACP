@@ -41,8 +41,8 @@ const ACP_TEXT_AGENT_MD = [
 
 const MAX_CACHED_SESSIONS = 4;
 const MAX_PERSISTED_SESSIONS = 16;
-const MAX_PERSISTED_NOTE_HASHES = 2000;
-const SESSION_IDLE_TTL_MS = 10 * 60 * 1000;
+const MAX_PERSISTED_NOTE_HASHES = 20000;
+const SESSION_IDLE_TTL_MS = 30 * 60 * 1000;
 const PERSISTED_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const ACP_SESSIONS_FILE_NAME = 'acp-sessions.json';
 const ACP_NARRATIVE_HOOK_NAME = 'acp-narrative-guard';
@@ -524,13 +524,37 @@ export class AcpRuntimeBridge {
                 const hashes = Array.isArray(rec.sentSystemNoteHashes)
                     ? rec.sentSystemNoteHashes.map(String).filter(Boolean).slice(-MAX_PERSISTED_NOTE_HASHES)
                     : [];
+                const leadingHashes = Array.isArray(rec.leadingSystemHashes)
+                    ? rec.leadingSystemHashes.map(String).filter(Boolean).slice(-MAX_PERSISTED_NOTE_HASHES)
+                    : [];
+                const shingles = Array.isArray(rec.lastAssistantShingles)
+                    ? rec.lastAssistantShingles.map(String).filter(Boolean).slice(0, 128)
+                    : [];
+                const dialogueFingerprints = Array.isArray(rec.dialogueFingerprints)
+                    ? rec.dialogueFingerprints
+                        .filter(fp => fp && typeof fp === 'object' && typeof fp.role === 'string' && typeof fp.hash === 'string')
+                        .slice(-120)
+                        .map(fp => ({
+                            role: String(fp.role),
+                            hash: String(fp.hash).slice(0, 32),
+                            looseHash: String(fp.looseHash || '').slice(0, 32)
+                        }))
+                    : [];
                 this.sessions.set(key, {
                     sessionId: String(rec.sessionId).trim(),
                     systemHash: String(rec.systemHash || ''),
+                    leadingSystemHashes: new Set(leadingHashes),
+                    rolloverMarkerDigest: String(rec.rolloverMarkerDigest || ''),
                     modelId: String(rec.modelId || ''),
                     thoughtLevel: String(rec.thoughtLevel || ''),
                     confirmedPrefixCount: Number(rec.confirmedPrefixCount) || 0,
                     confirmedPrefixHash: String(rec.confirmedPrefixHash || ''),
+                    confirmedInputCount: Number(rec.confirmedInputCount) || 0,
+                    confirmedInputHash: String(rec.confirmedInputHash || ''),
+                    lastAssistantLooseHash: String(rec.lastAssistantLooseHash || ''),
+                    lastAssistantShingles: shingles,
+                    lastAssistantName: String(rec.lastAssistantName || ''),
+                    dialogueFingerprints,
                     sentSystemNoteHashes: new Set(hashes),
                     reuseTurnsSinceTrailingRefresh: Number(rec.reuseTurnsSinceTrailingRefresh) || 0,
                     lastContextUsed: Number(rec.lastContextUsed) || 0,
@@ -560,17 +584,48 @@ export class AcpRuntimeBridge {
             .sort((a, b) => (Number(b[1].updatedAt) || 0) - (Number(a[1].updatedAt) || 0))
             .slice(0, MAX_PERSISTED_SESSIONS);
 
+        const trimNoteHashesPrioritized = (rawHashes) => {
+            const list = rawHashes instanceof Set ? [...rawHashes] : (Array.isArray(rawHashes) ? rawHashes : []);
+            if (list.length <= MAX_PERSISTED_NOTE_HASHES) return list;
+            const blockHashes = [];
+            const lineHashes = [];
+            for (const h of list) {
+                const s = String(h || '');
+                if (!s) continue;
+                if (s.startsWith('line:') || s.startsWith('sline:')) lineHashes.push(s);
+                else blockHashes.push(s);
+            }
+            const keptBlocks = blockHashes.slice(0, MAX_PERSISTED_NOTE_HASHES);
+            const remain = Math.max(0, MAX_PERSISTED_NOTE_HASHES - keptBlocks.length);
+            return remain > 0 ? [...keptBlocks, ...lineHashes.slice(-remain)] : keptBlocks;
+        };
+
         for (const [key, entry] of valid) {
-            const hashes = entry.sentSystemNoteHashes instanceof Set
-                ? [...entry.sentSystemNoteHashes].slice(-MAX_PERSISTED_NOTE_HASHES)
+            const hashes = trimNoteHashesPrioritized(entry.sentSystemNoteHashes);
+            const leadingHashes = entry.leadingSystemHashes instanceof Set
+                ? [...entry.leadingSystemHashes].slice(-MAX_PERSISTED_NOTE_HASHES)
+                : (Array.isArray(entry.leadingSystemHashes) ? entry.leadingSystemHashes.slice(-MAX_PERSISTED_NOTE_HASHES) : []);
+            const shingles = Array.isArray(entry.lastAssistantShingles)
+                ? entry.lastAssistantShingles.slice(0, 128)
+                : [];
+            const dialogueFingerprints = Array.isArray(entry.dialogueFingerprints)
+                ? entry.dialogueFingerprints.slice(-120)
                 : [];
             snapshot[key] = {
                 sessionId: entry.sessionId,
                 systemHash: entry.systemHash || '',
+                leadingSystemHashes: leadingHashes,
+                rolloverMarkerDigest: entry.rolloverMarkerDigest || '',
                 modelId: entry.modelId || '',
                 thoughtLevel: entry.thoughtLevel || '',
                 confirmedPrefixCount: entry.confirmedPrefixCount,
                 confirmedPrefixHash: entry.confirmedPrefixHash,
+                confirmedInputCount: Number(entry.confirmedInputCount) || 0,
+                confirmedInputHash: String(entry.confirmedInputHash || ''),
+                lastAssistantLooseHash: String(entry.lastAssistantLooseHash || ''),
+                lastAssistantShingles: shingles,
+                lastAssistantName: String(entry.lastAssistantName || ''),
+                dialogueFingerprints,
                 sentSystemNoteHashes: hashes,
                 reuseTurnsSinceTrailingRefresh: Number(entry.reuseTurnsSinceTrailingRefresh) || 0,
                 lastContextUsed: Number(entry.lastContextUsed) || 0,
@@ -753,13 +808,19 @@ export class AcpRuntimeBridge {
         const now = Date.now();
         let mutated = false;
         for (const [key, entry] of this.sessions.entries()) {
-            const ttl = entry.needsResume ? PERSISTED_SESSION_TTL_MS : SESSION_IDLE_TTL_MS;
-            if (!entry.busy && now - entry.updatedAt > ttl) {
+            if (entry.busy) continue;
+            const age = now - entry.updatedAt;
+            if (age > PERSISTED_SESSION_TTL_MS) {
                 this.sessions.delete(key);
                 mutated = true;
                 if (!entry.needsResume) {
                     await this._closeSessionQuietly(entry.sessionId);
                 }
+            } else if (!entry.needsResume && age > SESSION_IDLE_TTL_MS) {
+                // 空闲超时先关闭活跃内存会话释放资源，但保留持久化索引以便 24 小时内 session/resume 复用缓存
+                entry.needsResume = true;
+                mutated = true;
+                await this._closeSessionQuietly(entry.sessionId);
             }
         }
         const countLive = () => {
@@ -1263,6 +1324,7 @@ export class AcpRuntimeBridge {
         model,
         reasoningEffort,
         currentModelId = '',
+        currentThoughtLevel = '',
         configOptions = [],
         forceSetModel = false
     }) {
@@ -1282,8 +1344,8 @@ export class AcpRuntimeBridge {
             activeModelId = targetModelId;
         }
 
-        let activeThoughtLevel = '';
-        if (targetThoughtLevel) {
+        let activeThoughtLevel = String(currentThoughtLevel || '');
+        if (targetThoughtLevel && (forceSetModel || targetThoughtLevel !== activeThoughtLevel)) {
             try {
                 const res = await this._sendRequest('session/set_config_option', {
                     sessionId,
@@ -1405,6 +1467,7 @@ export class AcpRuntimeBridge {
                                 model: effectiveModel,
                                 reasoningEffort: effectiveEffort,
                                 currentModelId: activeModelId,
+                                currentThoughtLevel: activeThoughtLevel,
                                 configOptions: this.cachedConfigOptions
                             });
                             activeModelId = applied.modelId;
@@ -1465,10 +1528,24 @@ export class AcpRuntimeBridge {
                 const sessionEntry = {
                     sessionId,
                     systemHash: currentPlan.systemHash,
+                    leadingSystemHashes: currentPlan.leadingSystemHashes instanceof Set
+                        ? new Set(currentPlan.leadingSystemHashes)
+                        : new Set(currentPlan.leadingSystemHashes || []),
+                    rolloverMarkerDigest: String(currentPlan.rolloverMarkerDigest || ''),
                     modelId: activeModelId,
                     thoughtLevel: activeThoughtLevel,
                     confirmedPrefixCount: confirmedPrefixCountForEstimate,
                     confirmedPrefixHash: sessionReused ? (existing?.confirmedPrefixHash || '') : '',
+                    confirmedInputCount: sessionReused ? (Number(existing?.confirmedInputCount) || 0) : 0,
+                    confirmedInputHash: sessionReused ? (existing?.confirmedInputHash || '') : '',
+                    lastAssistantLooseHash: sessionReused ? (existing?.lastAssistantLooseHash || '') : '',
+                    lastAssistantShingles: sessionReused && Array.isArray(existing?.lastAssistantShingles)
+                        ? existing.lastAssistantShingles.slice(0, 128)
+                        : [],
+                    lastAssistantName: sessionReused ? (existing?.lastAssistantName || '') : '',
+                    dialogueFingerprints: sessionReused && Array.isArray(existing?.dialogueFingerprints)
+                        ? existing.dialogueFingerprints.slice(-120)
+                        : [],
                     sentSystemNoteHashes: sessionReused
                         ? (existing?.sentSystemNoteHashes instanceof Set
                             ? new Set(existing.sentSystemNoteHashes)
@@ -1718,6 +1795,16 @@ export class AcpRuntimeBridge {
                         });
                         sessionEntry.confirmedPrefixCount = nextPrefix.confirmedPrefixCount;
                         sessionEntry.confirmedPrefixHash = nextPrefix.confirmedPrefixHash;
+                        sessionEntry.confirmedInputCount = nextPrefix.confirmedInputCount;
+                        sessionEntry.confirmedInputHash = nextPrefix.confirmedInputHash;
+                        sessionEntry.lastAssistantLooseHash = nextPrefix.lastAssistantLooseHash;
+                        sessionEntry.lastAssistantShingles = nextPrefix.lastAssistantShingles;
+                        sessionEntry.lastAssistantName = nextPrefix.lastAssistantName;
+                        sessionEntry.dialogueFingerprints = nextPrefix.dialogueFingerprints;
+                        sessionEntry.leadingSystemHashes = currentPlan.leadingSystemHashes instanceof Set
+                            ? currentPlan.leadingSystemHashes
+                            : new Set(currentPlan.leadingSystemHashes || []);
+                        sessionEntry.rolloverMarkerDigest = String(currentPlan.rolloverMarkerDigest || '');
                         sessionEntry.sentSystemNoteHashes = currentPlan.sentSystemNoteHashes instanceof Set
                             ? currentPlan.sentSystemNoteHashes
                             : new Set(currentPlan.sentSystemNoteHashes || []);
@@ -1736,6 +1823,7 @@ export class AcpRuntimeBridge {
                         sessionId,
                         sessionReused,
                         sessionResumed,
+                        reuseReason: currentPlan.reuseReason || '',
                         modelId: activeModelId,
                         chunkCount,
                         contextUsage: lastContextUsage,

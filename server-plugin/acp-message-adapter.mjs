@@ -220,7 +220,24 @@ const formatSystemNotesBlock = (notes, title = 'Context & Worldbook Notes') => {
     return `[${title}]\n${cleaned.join('\n\n')}`;
 };
 
-export const buildAcpPromptBlocks = ({ entries, leadingSystem = [], trailingSystemNotes = [], incremental = false }) => {
+const formatSyncedDialogueBlock = (entries = []) => {
+    const list = Array.isArray(entries) ? entries : [];
+    if (!list.length) return '';
+    const lines = list.map((entry) => {
+        const header = formatRoleHeader(entry);
+        return entry.trimmedText ? `${header}\n${entry.trimmedText}` : header;
+    });
+    return `[Synced Dialogue]\n以下为当前已对齐的最新剧情对话（按时间顺序，截止到本轮用户消息之前）。此前同轮或被修改的旧草稿已作废，请仅以本段对话作为最新剧情基准继续叙事，不要复述这些内容。\n\n${lines.join('\n\n')}`;
+};
+
+export const buildAcpPromptBlocks = ({
+    entries,
+    leadingSystem = [],
+    incrementalLeadingNotes = [],
+    syncedDialogueEntries = [],
+    trailingSystemNotes = [],
+    incremental = false
+}) => {
     const blocks = [];
     const textSections = [];
     const list = Array.isArray(entries) ? entries : [];
@@ -230,6 +247,16 @@ export const buildAcpPromptBlocks = ({ entries, leadingSystem = [], trailingSyst
         if (cleanedLead.length) {
             textSections.push(`[Story Guidelines & World Settings]\n${cleanedLead.join('\n\n')}`);
         }
+    }
+
+    if (incremental && Array.isArray(incrementalLeadingNotes) && incrementalLeadingNotes.length) {
+        const updatedLeadBlock = formatSystemNotesBlock(incrementalLeadingNotes, 'Updated Worldbook & System Context');
+        if (updatedLeadBlock) textSections.push(updatedLeadBlock);
+    }
+
+    if (incremental && Array.isArray(syncedDialogueEntries) && syncedDialogueEntries.length) {
+        const syncedBlock = formatSyncedDialogueBlock(syncedDialogueEntries);
+        if (syncedBlock) textSections.push(syncedBlock);
     }
 
     if (incremental) {
@@ -329,23 +356,155 @@ const splitSystemNoteParagraphs = (note) => {
     return parts.length ? parts : [clean];
 };
 
-const collectSystemNoteHashes = ({ entries = [], trailingNotes = [] }) => {
+const HASH_HEX_LENGTH = 16;
+const MIN_LINE_HASH_LENGTH = 20;
+const FULL_MODE_DIALOGUE_HASH_MIN_LENGTH = 400;
+const PUNCTUATION_ONLY_RE = /^[\s\p{P}\p{S}]+$/u;
+const CLOSING_TAG_ONLY_RE = /^<\/[a-zA-Z0-9_:-]+>$/;
+const MARKDOWN_TABLE_ROW_RE = /^\|.+\|$/;
+const HEADING_LINE_RE = /^(?:#{1,6}\s+\S|<[a-zA-Z][a-zA-Z0-9_:-]*(?:\s[^<>]*)?>)/;
+
+const shortSha256 = (value) => sha256(value).slice(0, HASH_HEX_LENGTH);
+
+const hashBlock = (block) => shortSha256(String(block || '').replace(/\s+/g, ' ').trim());
+
+const isPunctuationOnlyLine = (line) => !line || PUNCTUATION_ONLY_RE.test(line);
+const isClosingTagOnlyLine = (line) => CLOSING_TAG_ONLY_RE.test(String(line || '').trim());
+const looksLikeHeadingLine = (line) => HEADING_LINE_RE.test(String(line || '').trim());
+
+const extractMeaningfulLines = (block) => String(block || '')
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(l => l.length > 0 && !isPunctuationOnlyLine(l) && !isClosingTagOnlyLine(l));
+
+const blockSortedHash = (block) => {
+    const lines = extractMeaningfulLines(block);
+    if (lines.length < 2) return '';
+    const sorted = [...lines].sort().join('\n');
+    return `sorted:${shortSha256(sorted)}`;
+};
+
+const lineHash = (line) => `line:${shortSha256(String(line || '').replace(/\s+/g, ' ').trim())}`;
+const shortLineHash = (line) => `sline:${shortSha256(String(line || '').replace(/\s+/g, ' ').trim())}`;
+
+const isMarkdownTableBlock = (block) => {
+    const lines = String(block || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    let tableRows = 0;
+    for (const line of lines) {
+        if (MARKDOWN_TABLE_ROW_RE.test(line)) tableRows += 1;
+        if (tableRows >= 2) return true;
+    }
+    return false;
+};
+
+const extractTableAnchor = (block) => {
+    const lines = String(block || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    for (const line of lines) {
+        if (MARKDOWN_TABLE_ROW_RE.test(line) && !isPunctuationOnlyLine(line)) return line;
+    }
+    return '';
+};
+
+const recordBlockHashes = (block, seenHashes) => {
+    const clean = trimNormalized(block);
+    if (!clean) return;
+    seenHashes.add(sha256(clean));
+    seenHashes.add(hashBlock(clean));
+    const sorted = blockSortedHash(clean);
+    if (sorted) seenHashes.add(sorted);
+    for (const line of extractMeaningfulLines(clean)) {
+        seenHashes.add(line.length >= MIN_LINE_HASH_LENGTH ? lineHash(line) : shortLineHash(line));
+    }
+};
+
+const collectSystemNoteHashes = ({ entries = [], leadingSystem = [], trailingNotes = [] }) => {
     const hashes = new Set();
     const recordNote = (note) => {
         for (const paragraph of splitSystemNoteParagraphs(note)) {
-            hashes.add(sha256(paragraph));
+            recordBlockHashes(paragraph, hashes);
         }
     };
+    for (const seg of (Array.isArray(leadingSystem) ? leadingSystem : [])) {
+        recordNote(seg);
+    }
     for (const entry of entries) {
-        if (!Array.isArray(entry?.precedingSystemNotes)) continue;
-        for (const note of entry.precedingSystemNotes) {
-            recordNote(note);
+        if (Array.isArray(entry?.precedingSystemNotes)) {
+            for (const note of entry.precedingSystemNotes) {
+                recordNote(note);
+            }
+        }
+        // 对齐 antigravity-tavern-plugin：首轮超长 user 消息（如酒馆后处理把预设静态规则合并进 user）
+        // 同步纳入行/块哈希基线，防止下一轮规则回到 system 时被整块重复注入。
+        if (entry?.role === 'user' && String(entry.trimmedText || '').length >= FULL_MODE_DIALOGUE_HASH_MIN_LENGTH) {
+            recordNote(entry.trimmedText);
         }
     }
     for (const note of trailingNotes) {
         recordNote(note);
     }
     return hashes;
+};
+
+const diffBlockAgainstKnownHashes = (paragraph, seenHashes) => {
+    const fullDigest = sha256(paragraph);
+    const blkHash = hashBlock(paragraph);
+    if (seenHashes.has(fullDigest) || seenHashes.has(blkHash)) {
+        return '';
+    }
+    const sorted = blockSortedHash(paragraph);
+    if (sorted && seenHashes.has(sorted)) {
+        seenHashes.add(fullDigest);
+        seenHashes.add(blkHash);
+        return '';
+    }
+
+    const meaningful = extractMeaningfulLines(paragraph);
+    const longLines = meaningful.filter(l => l.length >= MIN_LINE_HASH_LENGTH);
+    const isTable = isMarkdownTableBlock(paragraph);
+
+    // 含长行或 Markdown 表格块时执行逐行 Diff，只下发真正新增/变化的行（如状态栏单行变更、世界书新增行）
+    if (longLines.length >= 1 || isTable) {
+        const isKnownLine = (line) => {
+            const h = line.length >= MIN_LINE_HASH_LENGTH ? lineHash(line) : shortLineHash(line);
+            return seenHashes.has(h);
+        };
+        const novelLines = meaningful.filter(l => !isKnownLine(l));
+        if (!novelLines.length) {
+            recordBlockHashes(paragraph, seenHashes);
+            return '';
+        }
+        const novelSet = new Set(novelLines);
+        const tableAnchor = isTable ? extractTableAnchor(paragraph) : '';
+        const orderedLines = paragraph.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+        const emitted = new Set();
+        const outputLines = [];
+        for (let i = 0; i < orderedLines.length; i += 1) {
+            const line = orderedLines[i];
+            if (novelSet.has(line)) {
+                if (!emitted.has(line)) {
+                    emitted.add(line);
+                    outputLines.push(line);
+                }
+                continue;
+            }
+            if (emitted.has(line) || isKnownLine(line) || isPunctuationOnlyLine(line)) continue;
+            if (tableAnchor && line === tableAnchor) {
+                emitted.add(line);
+                outputLines.push(line);
+                continue;
+            }
+            const nextLine = orderedLines[i + 1];
+            if (nextLine && novelSet.has(nextLine) && looksLikeHeadingLine(line)) {
+                emitted.add(line);
+                outputLines.push(line);
+            }
+        }
+        recordBlockHashes(paragraph, seenHashes);
+        return outputLines.join('\n');
+    }
+
+    recordBlockHashes(paragraph, seenHashes);
+    return paragraph;
 };
 
 const takeUnseenSystemNotes = (notes, seenHashes, { mode = 'off', forceRefresh = false } = {}) => {
@@ -355,21 +514,20 @@ const takeUnseenSystemNotes = (notes, seenHashes, { mode = 'off', forceRefresh =
         if (!clean) continue;
         const paragraphs = splitSystemNoteParagraphs(clean);
         if (mode === 'off' || forceRefresh) {
-            for (const p of paragraphs) seenHashes.add(sha256(p));
+            for (const p of paragraphs) recordBlockHashes(p, seenHashes);
             out.push(clean);
             continue;
         }
         const kept = [];
         for (const p of paragraphs) {
-            const digest = sha256(p);
-            const alreadySent = seenHashes.has(digest);
-            seenHashes.add(digest);
             if (mode === 'balanced' && isProtectedShortTailAnchor(p)) {
+                recordBlockHashes(p, seenHashes);
                 kept.push(p);
                 continue;
             }
-            if (!alreadySent) {
-                kept.push(p);
+            const diffed = diffBlockAgainstKnownHashes(p, seenHashes);
+            if (diffed) {
+                kept.push(diffed);
             }
         }
         if (kept.length) {
@@ -377,6 +535,312 @@ const takeUnseenSystemNotes = (notes, seenHashes, { mode = 'off', forceRefresh =
         }
     }
     return out;
+};
+
+const ROLLOVER_SUMMARY_MARKER = '[ST-ACP 前情提要与已归档剧情摘要]';
+const LEADING_SYSTEM_MIN_OVERLAP = 0.55;
+const ASSISTANT_SHINGLE_SIZE = 6;
+const ASSISTANT_MAX_SHINGLES = 128;
+const ASSISTANT_MIN_SHINGLE_OVERLAP = 0.65;
+const MAX_DIALOGUE_FINGERPRINTS = 120;
+const LIGHT_DIVERGENCE_MAX_DEPTH = 2;
+const ROLLBACK_SYNC_WINDOW = 6;
+
+const splitLeadingSystemParagraphs = (leadingSystem = []) => {
+    const out = [];
+    for (const seg of (Array.isArray(leadingSystem) ? leadingSystem : [])) {
+        for (const p of splitSystemNoteParagraphs(seg)) {
+            out.push(p);
+        }
+    }
+    return out;
+};
+
+const collectLeadingSystemHashes = (leadingSystem = []) => {
+    const hashes = new Set();
+    for (const p of splitLeadingSystemParagraphs(leadingSystem)) {
+        hashes.add(sha256(p));
+    }
+    return hashes;
+};
+
+const extractRolloverMarkerDigest = (leadingSystem = []) => {
+    const matched = (Array.isArray(leadingSystem) ? leadingSystem : [])
+        .map(s => trimNormalized(s))
+        .filter(s => s.includes(ROLLOVER_SUMMARY_MARKER));
+    return matched.length ? sha256(matched.join('\n\n')) : '';
+};
+
+const evaluateLeadingSystemCompatibility = ({ previousSession, leadingSystem, systemHash }) => {
+    if (previousSession.systemHash === systemHash) {
+        return { compatible: true, systemChanged: false, deltaNotes: [] };
+    }
+    const prevRollover = String(previousSession.rolloverMarkerDigest || '');
+    const currRollover = extractRolloverMarkerDigest(leadingSystem);
+    if (prevRollover !== currRollover) {
+        return { compatible: false, systemChanged: true, deltaNotes: [] };
+    }
+
+    const prevHashes = previousSession.leadingSystemHashes instanceof Set
+        ? previousSession.leadingSystemHashes
+        : new Set(Array.isArray(previousSession.leadingSystemHashes) ? previousSession.leadingSystemHashes : []);
+    const knownNoteHashes = previousSession.sentSystemNoteHashes instanceof Set
+        ? previousSession.sentSystemNoteHashes
+        : new Set(Array.isArray(previousSession.sentSystemNoteHashes) ? previousSession.sentSystemNoteHashes : []);
+    if (!prevHashes.size && !knownNoteHashes.size) {
+        return { compatible: false, systemChanged: true, deltaNotes: [] };
+    }
+
+    const currParagraphs = splitLeadingSystemParagraphs(leadingSystem);
+    if (!currParagraphs.length) {
+        return { compatible: false, systemChanged: true, deltaNotes: [] };
+    }
+
+    let totalChars = 0;
+    let matchedChars = 0;
+    const deltaNotes = [];
+    for (const p of currParagraphs) {
+        const len = Math.max(1, p.length);
+        totalChars += len;
+        const pDigest = sha256(p);
+        const pBlk = hashBlock(p);
+        const pSorted = blockSortedHash(p);
+        if (
+            prevHashes.has(pDigest)
+            || knownNoteHashes.has(pDigest)
+            || knownNoteHashes.has(pBlk)
+            || (pSorted && knownNoteHashes.has(pSorted))
+        ) {
+            matchedChars += len;
+            continue;
+        }
+        // 行级兜底：单个大段落中仅微调了时间宏/楼层号/单行变量时，仍按行级重叠度计入匹配，
+        // 避免整段被判为 0% 命中而误销毁 ACP 会话。
+        const lines = extractMeaningfulLines(p);
+        if (lines.length >= 2 && knownNoteHashes.size > 0) {
+            let lineTotal = 0;
+            let lineMatched = 0;
+            for (const line of lines) {
+                const lLen = Math.max(1, line.length);
+                lineTotal += lLen;
+                const lh = line.length >= MIN_LINE_HASH_LENGTH ? lineHash(line) : shortLineHash(line);
+                if (knownNoteHashes.has(lh)) lineMatched += lLen;
+            }
+            if (lineTotal > 0 && lineMatched > 0) {
+                matchedChars += Math.round(len * (lineMatched / lineTotal));
+            }
+        }
+        deltaNotes.push(p);
+    }
+
+    const overlapRatio = totalChars > 0 ? (matchedChars / totalChars) : 0;
+    if (overlapRatio < LEADING_SYSTEM_MIN_OVERLAP) {
+        return { compatible: false, systemChanged: true, deltaNotes: [] };
+    }
+    return { compatible: true, systemChanged: true, deltaNotes };
+};
+
+const normalizeForLooseAssistantCompare = (rawText, assistantName = '') => {
+    let text = normalizeLineEndings(rawText || '');
+    if (!text.trim()) return '';
+    // 剥离常见思考块、折叠详情块、样式/脚本与 HTML 注释（SillyTavern 正则常在发回历史时剔除这些块）
+    text = text
+        .replace(/<(?:cot|thinking|think|thought|details|summary|style|script)\b[^>]*>[\s\S]*?<\/(?:cot|thinking|think|thought|details|summary|style|script)>/gi, ' ')
+        .replace(/<!--[\s\S]*?-->/g, ' ');
+    // 剥离 SillyTavern Names Behavior = Message Content 时附加的 "角色名: " 前缀
+    const cleanName = String(assistantName || '').trim();
+    if (cleanName) {
+        const escaped = cleanName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        text = text.replace(new RegExp(`^\\s*${escaped}\\s*[:：]\\s*`, 'i'), '');
+    }
+    // 剥离残余 XML/HTML 标签壳（如 <content> / </content>），保留内部正文
+    text = text.replace(/<\/?[a-zA-Z][a-zA-Z0-9_:-]*(?:\s[^<>]*)?>/g, ' ');
+    return text.replace(/\s+/g, ' ').trim();
+};
+
+const extractAssistantShingleHashes = (normalizedText) => {
+    const compact = String(normalizedText || '').replace(/\s+/g, '');
+    if (compact.length < ASSISTANT_SHINGLE_SIZE) return [];
+    const totalPositions = compact.length - ASSISTANT_SHINGLE_SIZE + 1;
+    const step = Math.max(1, Math.floor(totalPositions / ASSISTANT_MAX_SHINGLES));
+    const seen = new Set();
+    const out = [];
+    for (let i = 0; i < totalPositions && out.length < ASSISTANT_MAX_SHINGLES; i += step) {
+        const slice = compact.slice(i, i + ASSISTANT_SHINGLE_SIZE);
+        const h = sha256(slice).slice(0, 8);
+        if (!seen.has(h)) {
+            seen.add(h);
+            out.push(h);
+        }
+    }
+    return out;
+};
+
+const isAssistantFormatVariant = (incomingEntry, previousSession) => {
+    if (!incomingEntry || incomingEntry.role !== 'assistant' || !previousSession) return false;
+    const prevLooseHash = String(previousSession.lastAssistantLooseHash || '');
+    const prevShingles = Array.isArray(previousSession.lastAssistantShingles) ? previousSession.lastAssistantShingles : [];
+    if (!prevLooseHash && !prevShingles.length) return false;
+
+    const candidateName = String(incomingEntry.name || previousSession.lastAssistantName || '').trim();
+    const incomingNorm = normalizeForLooseAssistantCompare(incomingEntry.trimmedText, candidateName);
+    if (!incomingNorm) return false;
+
+    if (prevLooseHash && sha256(incomingNorm) === prevLooseHash) {
+        return true;
+    }
+
+    if (prevShingles.length >= 6) {
+        const incomingShingles = extractAssistantShingleHashes(incomingNorm);
+        if (incomingShingles.length >= 6) {
+            const prevSet = new Set(prevShingles);
+            let hits = 0;
+            for (const h of incomingShingles) {
+                if (prevSet.has(h)) hits += 1;
+            }
+            const containment = hits / incomingShingles.length;
+            if (containment >= ASSISTANT_MIN_SHINGLE_OVERLAP) {
+                return true;
+            }
+        }
+    }
+    return false;
+};
+
+const buildDialogueEntryFingerprint = (entry, fallbackAssistantName = '') => {
+    const role = String(entry?.role || 'user');
+    const name = String(entry?.name || (role === 'assistant' ? fallbackAssistantName : '') || '').trim();
+    const loose = normalizeForLooseAssistantCompare(entry?.trimmedText || '', name);
+    return {
+        role,
+        hash: hashEntry(entry).slice(0, HASH_HEX_LENGTH),
+        looseHash: loose ? shortSha256(loose) : ''
+    };
+};
+
+const fingerprintMatchesEntry = (fp, entry, fallbackAssistantName = '') => {
+    if (!fp || !entry || fp.role !== entry.role) return false;
+    const h = hashEntry(entry).slice(0, HASH_HEX_LENGTH);
+    if (fp.hash && h === fp.hash) return true;
+    if (fp.looseHash) {
+        const name = String(entry.name || (entry.role === 'assistant' ? fallbackAssistantName : '') || '').trim();
+        const loose = normalizeForLooseAssistantCompare(entry.trimmedText || '', name);
+        if (loose && shortSha256(loose) === fp.looseHash) return true;
+    }
+    return false;
+};
+
+/**
+ * 对齐 `antigravity-tavern-plugin` 的滑动窗口与隐藏 user 窗口历史分歧检测。
+ * 返回：
+ *   - aligned: true 且 divergenceDepth === 0 表示完全对齐（含 max_context 前端滑窗裁切与隐藏历史 user 滑窗）；
+ *   - divergenceDepth > 0 且 <= LIGHT_DIVERGENCE_MAX_DEPTH 表示轻量分歧（如单次 Swipe / 编辑最近 1~2 楼），
+ *     可继续复用 ACP 会话保住前缀缓存，仅通过 `[Synced Dialogue]` 同步分歧尾部；
+ *   - divergenceDepth > LIGHT_DIVERGENCE_MAX_DEPTH 表示深度分歧，应重建干净新会话。
+ */
+const analyzeSlidingWindowAlignment = (expectedFingerprints, priorEntries, fallbackAssistantName = '') => {
+    const left = Array.isArray(expectedFingerprints) ? expectedFingerprints : [];
+    const right = Array.isArray(priorEntries) ? priorEntries : [];
+    if (!left.length) return { matched: false, divergenceDepth: Infinity, syncEntries: [], reason: 'no_baseline' };
+    if (!right.length) return { matched: false, divergenceDepth: left.length, syncEntries: [], reason: 'empty_prior' };
+
+    const matchesAt = (fp, entry) => fingerprintMatchesEntry(fp, entry, fallbackAssistantName);
+    const alignedAt = (start, srcLeft = left) => {
+        for (let i = 0; i < right.length; i += 1) {
+            if (!matchesAt(srcLeft[start + i], right[i])) return i;
+        }
+        return right.length;
+    };
+
+    // 1. 滑动窗口：实际历史比期望历史短（max_context 从前端裁掉了最早消息，或隐藏了历史 user 楼层）
+    if (right.length < left.length) {
+        const offset = left.length - right.length;
+        const suffixMatched = alignedAt(offset);
+        if (suffixMatched === right.length) {
+            return { matched: true, divergenceDepth: 0, syncEntries: [], reason: 'sliding_window' };
+        }
+
+        // 隐藏历史 user 楼层：actual 全是 assistant，按 assistant 子序列做后缀对齐
+        if (right.every(e => e.role === 'assistant') && left.some(fp => fp.role === 'user')) {
+            const expectedAssistants = left.filter(fp => fp.role === 'assistant');
+            if (expectedAssistants.length >= right.length) {
+                const aOffset = expectedAssistants.length - right.length;
+                const aMatched = alignedAt(aOffset, expectedAssistants);
+                if (aMatched === right.length) {
+                    return { matched: true, divergenceDepth: 0, syncEntries: [], reason: 'hidden_user_window' };
+                }
+                if (aMatched > 0) {
+                    const depth = (right.length - aMatched) * 2;
+                    return {
+                        matched: depth <= LIGHT_DIVERGENCE_MAX_DEPTH,
+                        divergenceDepth: depth,
+                        syncEntries: right.slice(Math.max(0, aMatched - 1)),
+                        reason: 'hidden_user_divergence'
+                    };
+                }
+            }
+        }
+
+        if (suffixMatched > 0) {
+            const depth = right.length - suffixMatched;
+            return {
+                matched: depth <= LIGHT_DIVERGENCE_MAX_DEPTH,
+                divergenceDepth: depth,
+                syncEntries: right.slice(Math.max(0, suffixMatched - 1)),
+                reason: 'sliding_window_tail_edit'
+            };
+        }
+
+        // 首条消息命中更早位置（可能删除了尾部 1~2 条或重 roll）
+        for (let start = 0; start < offset; start += 1) {
+            if (!matchesAt(left[start], right[0])) continue;
+            const matchedCount = alignedAt(start);
+            if (matchedCount > 0) {
+                const depth = Math.max(1, left.length - start - matchedCount);
+                const syncStart = matchedCount === right.length
+                    ? Math.max(0, right.length - Math.min(ROLLBACK_SYNC_WINDOW, 2))
+                    : Math.max(0, matchedCount - 1);
+                return {
+                    matched: depth <= LIGHT_DIVERGENCE_MAX_DEPTH,
+                    divergenceDepth: depth,
+                    syncEntries: right.slice(syncStart),
+                    reason: 'window_rollback'
+                };
+            }
+        }
+
+        return { matched: false, divergenceDepth: left.length, syncEntries: [], reason: 'window_mismatch' };
+    }
+
+    // 2. 等长或实际更长：从头逐条比对
+    const limit = Math.min(left.length, right.length);
+    let firstDiff = -1;
+    for (let i = 0; i < limit; i += 1) {
+        if (!matchesAt(left[i], right[i])) {
+            firstDiff = i;
+            break;
+        }
+    }
+    if (firstDiff === -1) {
+        if (right.length === left.length) {
+            return { matched: true, divergenceDepth: 0, syncEntries: [], reason: 'fingerprint_exact' };
+        }
+        // 实际比期望多出若干条（如手动插楼/续写），仅需同步新增段
+        return {
+            matched: true,
+            divergenceDepth: 0,
+            syncEntries: right.slice(left.length),
+            reason: 'prefix_extended'
+        };
+    }
+
+    const depth = Math.max(1, left.length - firstDiff);
+    return {
+        matched: depth <= LIGHT_DIVERGENCE_MAX_DEPTH,
+        divergenceDepth: depth,
+        syncEntries: right.slice(firstDiff),
+        reason: 'tail_divergence'
+    };
 };
 
 export const planAcpTurn = ({
@@ -390,21 +854,78 @@ export const planAcpTurn = ({
     const parsed = splitChatMessages(messages);
     const { leadingSystem, dialogueEntries, trailingSystemNotes, systemPrompt, systemHash } = parsed;
     const sessionSystemPrompt = buildAcpSessionFraming();
+    const leadingSystemHashes = collectLeadingSystemHashes(leadingSystem);
+    const rolloverMarkerDigest = extractRolloverMarkerDigest(leadingSystem);
     const policy = resolveTrailingDedupPolicy({
         deduplicateTrailingNotes,
         trailingDedupMode,
         trailingRefreshInterval
     });
 
-    const canReuse = Boolean(
-        !resetSession
-        && previousSession
-        && previousSession.sessionId
-        && previousSession.systemHash === systemHash
-        && previousSession.confirmedPrefixCount > 0
-        && dialogueEntries.length > previousSession.confirmedPrefixCount
-        && computePrefixHash(dialogueEntries, previousSession.confirmedPrefixCount) === previousSession.confirmedPrefixHash
-    );
+    let reuseReason = '';
+    let canReuse = false;
+    let incrementalLeadingNotes = [];
+    let syncedDialogueEntries = [];
+    let deltaSliceStart = 0;
+
+    if (resetSession) {
+        reuseReason = 'reset_requested';
+    } else if (!previousSession || !previousSession.sessionId || !(previousSession.confirmedPrefixCount > 0)) {
+        reuseReason = 'no_session';
+    } else {
+        const sysCompat = evaluateLeadingSystemCompatibility({ previousSession, leadingSystem, systemHash });
+        if (!sysCompat.compatible) {
+            reuseReason = 'system_changed';
+        } else if (dialogueEntries.length > previousSession.confirmedPrefixCount) {
+            const exactPrefixMatch = computePrefixHash(dialogueEntries, previousSession.confirmedPrefixCount) === previousSession.confirmedPrefixHash;
+            let looseAssistantMatch = false;
+            if (!exactPrefixMatch) {
+                const prevInputCount = Number(previousSession.confirmedInputCount) || 0;
+                const prevInputHash = String(previousSession.confirmedInputHash || '');
+                if (
+                    prevInputCount > 0
+                    && prevInputHash
+                    && previousSession.confirmedPrefixCount === prevInputCount + 1
+                    && computePrefixHash(dialogueEntries, prevInputCount) === prevInputHash
+                ) {
+                    looseAssistantMatch = isAssistantFormatVariant(dialogueEntries[prevInputCount], previousSession);
+                }
+            }
+
+            if (exactPrefixMatch || looseAssistantMatch) {
+                canReuse = true;
+                deltaSliceStart = previousSession.confirmedPrefixCount;
+                incrementalLeadingNotes = sysCompat.deltaNotes;
+                const baseReason = exactPrefixMatch ? 'exact' : 'assistant_format_variant';
+                reuseReason = sysCompat.systemChanged ? `${baseReason}+system_delta` : baseReason;
+            }
+        }
+
+        // L3：滑动窗口 / 隐藏 user 窗口 / 轻量分歧（Swipe 或编辑最近 1~2 楼）复用
+        if (!canReuse && sysCompat.compatible && Array.isArray(previousSession.dialogueFingerprints) && previousSession.dialogueFingerprints.length > 0 && dialogueEntries.length > 0) {
+            const lastIsUser = dialogueEntries[dialogueEntries.length - 1]?.role === 'user';
+            const priorEntries = lastIsUser ? dialogueEntries.slice(0, -1) : dialogueEntries;
+            const alignment = analyzeSlidingWindowAlignment(
+                previousSession.dialogueFingerprints,
+                priorEntries,
+                previousSession.lastAssistantName || ''
+            );
+            if (alignment.matched) {
+                canReuse = true;
+                incrementalLeadingNotes = sysCompat.deltaNotes;
+                syncedDialogueEntries = alignment.syncEntries;
+                deltaSliceStart = lastIsUser ? dialogueEntries.length - 1 : dialogueEntries.length;
+                const baseReason = alignment.divergenceDepth > 0
+                    ? `light_sync_${alignment.reason}`
+                    : alignment.reason;
+                reuseReason = sysCompat.systemChanged ? `${baseReason}+system_delta` : baseReason;
+            } else if (!reuseReason) {
+                reuseReason = dialogueEntries.length <= previousSession.confirmedPrefixCount ? 'prefix_shrunk' : 'prefix_mismatch';
+            }
+        } else if (!canReuse && !reuseReason) {
+            reuseReason = dialogueEntries.length <= previousSession.confirmedPrefixCount ? 'prefix_shrunk' : 'prefix_mismatch';
+        }
+    }
 
     if (canReuse) {
         const sentSystemNoteHashes = new Set(previousSession.sentSystemNoteHashes || []);
@@ -413,7 +934,14 @@ export const planAcpTurn = ({
         const shouldForceRefresh = policy.mode !== 'off' && policy.refreshInterval > 0 && nextTurns >= policy.refreshInterval;
         const nextReuseTurnsSinceRefresh = (policy.mode === 'off' || shouldForceRefresh) ? 0 : nextTurns;
 
-        const deltaEntries = dialogueEntries.slice(previousSession.confirmedPrefixCount).map((entry) => ({
+        const filteredLeadingDelta = incrementalLeadingNotes.length
+            ? takeUnseenSystemNotes(incrementalLeadingNotes, sentSystemNoteHashes, {
+                mode: 'full',
+                forceRefresh: false
+            })
+            : [];
+
+        const deltaEntries = dialogueEntries.slice(deltaSliceStart).map((entry) => ({
             ...entry,
             precedingSystemNotes: takeUnseenSystemNotes(entry.precedingSystemNotes, sentSystemNoteHashes, {
                 mode: policy.mode,
@@ -426,15 +954,26 @@ export const planAcpTurn = ({
         });
         const promptBlocks = buildAcpPromptBlocks({
             entries: deltaEntries,
+            incrementalLeadingNotes: filteredLeadingDelta,
+            syncedDialogueEntries,
             trailingSystemNotes: incrementalTrailingNotes,
             incremental: true
         });
+        const mergedLeadingHashes = new Set([
+            ...(previousSession.leadingSystemHashes instanceof Set
+                ? previousSession.leadingSystemHashes
+                : (Array.isArray(previousSession.leadingSystemHashes) ? previousSession.leadingSystemHashes : [])),
+            ...leadingSystemHashes
+        ]);
         return {
             mode: 'reuse',
+            reuseReason,
             sessionId: previousSession.sessionId,
             systemPrompt,
             sessionSystemPrompt,
             systemHash,
+            leadingSystemHashes: mergedLeadingHashes,
+            rolloverMarkerDigest,
             promptBlocks,
             dialogueEntries,
             sentSystemNoteHashes,
@@ -447,6 +986,7 @@ export const planAcpTurn = ({
 
     const sentSystemNoteHashes = collectSystemNoteHashes({
         entries: dialogueEntries,
+        leadingSystem,
         trailingNotes: trailingSystemNotes
     });
     const promptBlocks = buildAcpPromptBlocks({
@@ -457,10 +997,13 @@ export const planAcpTurn = ({
     });
     return {
         mode: 'fresh',
+        reuseReason,
         sessionId: '',
         systemPrompt,
         sessionSystemPrompt,
         systemHash,
+        leadingSystemHashes,
+        rolloverMarkerDigest,
         promptBlocks,
         dialogueEntries,
         sentSystemNoteHashes,
@@ -472,11 +1015,13 @@ export const planAcpTurn = ({
 };
 
 export const computeNextConfirmedPrefix = ({ dialogueEntries, assistantText, assistantName = '' }) => {
+    const baseEntries = Array.isArray(dialogueEntries) ? dialogueEntries : [];
+    const cleanAssistantName = String(assistantName || '').trim();
     const nextEntries = [
-        ...(Array.isArray(dialogueEntries) ? dialogueEntries : []),
+        ...baseEntries,
         {
             role: 'assistant',
-            name: String(assistantName || '').trim(),
+            name: cleanAssistantName,
             text: normalizeLineEndings(assistantText || ''),
             trimmedText: trimNormalized(assistantText || ''),
             images: [],
@@ -484,9 +1029,19 @@ export const computeNextConfirmedPrefix = ({ dialogueEntries, assistantText, ass
             precedingSystemNotes: []
         }
     ];
+    const looseNorm = normalizeForLooseAssistantCompare(assistantText || '', cleanAssistantName);
+    const dialogueFingerprints = nextEntries
+        .slice(-MAX_DIALOGUE_FINGERPRINTS)
+        .map(e => buildDialogueEntryFingerprint(e, cleanAssistantName));
     return {
         confirmedPrefixCount: nextEntries.length,
-        confirmedPrefixHash: computePrefixHash(nextEntries, nextEntries.length)
+        confirmedPrefixHash: computePrefixHash(nextEntries, nextEntries.length),
+        confirmedInputCount: baseEntries.length,
+        confirmedInputHash: computePrefixHash(baseEntries, baseEntries.length),
+        lastAssistantLooseHash: looseNorm ? sha256(looseNorm) : '',
+        lastAssistantShingles: extractAssistantShingleHashes(looseNorm),
+        lastAssistantName: cleanAssistantName,
+        dialogueFingerprints
     };
 };
 
@@ -527,7 +1082,7 @@ const estimatePrefixTokens = ({ systemPrompt = '', sessionSystemPrompt = '', pre
             total += estimateAcpTokens(entry.text || '');
             if (Array.isArray(entry.precedingSystemNotes)) {
                 for (const note of entry.precedingSystemNotes) {
-                    total += estimateAcpTokens(note?.text || '');
+                    total += estimateAcpTokens(typeof note === 'string' ? note : (note?.text || ''));
                 }
             }
             if (Array.isArray(entry.images) && entry.images.length) {
@@ -543,17 +1098,19 @@ export const normalizeAcpUsage = (usage) => {
     const inputTokens = Number(usage.inputTokens ?? usage.input_tokens ?? 0) || 0;
     const outputTokens = Number(usage.outputTokens ?? usage.output_tokens ?? 0) || 0;
     const cachedReadTokens = Number(usage.cachedReadTokens ?? usage.cached_read_tokens ?? 0) || 0;
+    const cachedWriteTokens = Number(usage.cachedWriteTokens ?? usage.cached_write_tokens ?? 0) || 0;
     const thoughtTokens = Number(usage.thoughtTokens ?? usage.thought_tokens ?? 0) || 0;
     const totalTokens = Number(usage.totalTokens ?? usage.total_tokens ?? (inputTokens + outputTokens + cachedReadTokens)) || 0;
 
-    if (!inputTokens && !outputTokens && !cachedReadTokens && !thoughtTokens && !totalTokens) return null;
+    if (!inputTokens && !outputTokens && !cachedReadTokens && !cachedWriteTokens && !thoughtTokens && !totalTokens) return null;
 
     return {
         prompt_tokens: inputTokens + cachedReadTokens,
         completion_tokens: outputTokens,
         total_tokens: totalTokens,
         prompt_tokens_details: {
-            cached_tokens: cachedReadTokens
+            cached_tokens: cachedReadTokens,
+            ...(cachedWriteTokens > 0 ? { cache_write_tokens: cachedWriteTokens } : {})
         },
         completion_tokens_details: {
             reasoning_tokens: thoughtTokens

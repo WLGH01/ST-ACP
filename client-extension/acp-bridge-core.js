@@ -525,8 +525,18 @@ export const createStAcpFetchInterceptor = ({
             ? injectRolloverSummaryIntoMessages(rawMessages, getRolloverSummary?.() || '')
             : rawMessages;
         const explicitAssistantName = String(payload.char_name || '').trim();
-        const messagesUseName = rawMessages.some(m => m && typeof m === 'object' && String(m.name || '').trim());
-        const assistantName = explicitAssistantName || ((!isQuiet && !isTest && messagesUseName) ? String(getAssistantName?.() || '').trim() : '');
+        const dialogueMessagesUseName = rawMessages.some((m) => {
+            if (!m || typeof m !== 'object') return false;
+            const role = String(m.role || 'user').toLowerCase().trim();
+            if (role === 'system' || role === 'developer') return false;
+            return Boolean(String(m.name || '').trim());
+        });
+        const existingAssistantName = rawMessages
+            .map((m) => (m && typeof m === 'object' && String(m.role || '').toLowerCase().trim() === 'assistant' ? String(m.name || '').trim() : ''))
+            .filter(Boolean)
+            .pop() || '';
+        const assistantName = existingAssistantName
+            || (dialogueMessagesUseName ? (explicitAssistantName || (!isQuiet && !isTest ? String(getAssistantName?.() || '').trim() : '')) : '');
         const chatLabel = isTest
             ? '连接测试'
             : (isQuiet ? '后台任务' : String(getChatLabel?.() || '').trim());

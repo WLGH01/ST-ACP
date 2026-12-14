@@ -419,7 +419,7 @@ export async function init(router, options = {}) {
                         }
                     }
                 });
-                log(`[ST-ACP] 对话完成 turn=${turnId} model=${result.modelId} reused=${result.sessionReused} ms=${Date.now() - startedAt}`);
+                log(`[ST-ACP] 对话完成 turn=${turnId} model=${result.modelId} reused=${result.sessionReused} reason=${result.reuseReason || '-'} ms=${Date.now() - startedAt}`);
                 await ledger.append(buildLedgerPayload({
                     body,
                     startedAt,
@@ -501,7 +501,7 @@ export async function init(router, options = {}) {
                     else if (event.type === 'context_usage') lastContextUsage = { used: event.used, size: event.size };
                 }
             });
-            log(`[ST-ACP] 对话完成(非流式) turn=${turnId} model=${result.modelId} reused=${result.sessionReused} ms=${Date.now() - startedAt}`);
+            log(`[ST-ACP] 对话完成(非流式) turn=${turnId} model=${result.modelId} reused=${result.sessionReused} reason=${result.reuseReason || '-'} ms=${Date.now() - startedAt}`);
             await ledger.append(buildLedgerPayload({
                 body,
                 startedAt,

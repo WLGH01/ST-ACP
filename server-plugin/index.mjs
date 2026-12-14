@@ -162,17 +162,22 @@ const buildLedgerPayload = ({
 
     return {
         ts: Date.now(),
+        turnId: String(result?.turnId || body?.turnId || ''),
         modelId: String(result?.modelId || sessionInfo?.modelId || body?.model || 'default'),
         chatLabel: resolveChatLabel(body, conversationKey),
         conversationKey,
         sessionId: String(result?.sessionId || sessionInfo?.sessionId || ''),
         sessionMode,
+        reuseReason: String(result?.reuseReason || ''),
         chunkCount: Number(result?.chunkCount || sessionInfo?.chunked?.chunkCount || 1) || 1,
         inputTokens,
         cachedTokens,
         outputTokens,
         thoughtTokens,
         totalTokens,
+        rawInputBytes: Number(result?.diffStats?.rawInputBytes || 0) || 0,
+        sentBytes: Number(result?.diffStats?.sentBytes || 0) || 0,
+        savedPct: Number(result?.diffStats?.savedPct || 0) || 0,
         contextUsed: Number(ctx?.used || 0) || 0,
         contextSize: Number(ctx?.size || 0) || 0,
         usageEstimated: Boolean(u?.estimated),
@@ -345,6 +350,105 @@ export async function init(router, options = {}) {
         return res.status(200).json({ ok: true, cancelled });
     });
 
+    router.get('/session-info', (req, res) => {
+        try {
+            const bridge = getBridge(req);
+            const chatKey = String(req.query?.chatKey || '').trim();
+            res.set('Cache-Control', 'no-store');
+            return res.status(200).json({ ok: true, ...bridge.getSessionInfo(chatKey) });
+        } catch (error) {
+            return res.status(500).json({ ok: false, error: sanitizeLogText(error?.message || '获取会话信息失败') });
+        }
+    });
+
+    router.get('/prompt-layers', (req, res) => {
+        try {
+            const bridge = getBridge(req);
+            const chatKey = String(req.query?.chatKey || '').trim();
+            res.set('Cache-Control', 'no-store');
+            return res.status(200).json({ ok: true, ...bridge.promptLayersStore.getState(chatKey) });
+        } catch (error) {
+            return res.status(500).json({ ok: false, error: sanitizeLogText(error?.message || '读取提示词编排失败') });
+        }
+    });
+
+    router.post('/prompt-layers/global', async (req, res) => {
+        try {
+            const bridge = getBridge(req);
+            const body = req.body && typeof req.body === 'object' ? req.body : {};
+            const globalProfile = await bridge.promptLayersStore.saveGlobal(body.profile || body);
+            bridge.recordDiagnostic('info', 'layers', '已保存全局三层提示词与工具提示词库');
+            return res.status(200).json({ ok: true, global: globalProfile });
+        } catch (error) {
+            return res.status(400).json({ ok: false, error: sanitizeLogText(error?.message || '保存全局提示词失败') });
+        }
+    });
+
+    router.post('/prompt-layers/chat', async (req, res) => {
+        try {
+            const bridge = getBridge(req);
+            const body = req.body && typeof req.body === 'object' ? req.body : {};
+            const state = await bridge.promptLayersStore.saveChat(body.chatKey || body.conversationKey || '', {
+                mode: body.mode === 'inherit' ? 'inherit' : 'custom',
+                profile: body.profile || null,
+                copyFromGlobal: Boolean(body.copyFromGlobal)
+            });
+            bridge.recordDiagnostic('info', 'layers', `已更新单对话提示词模式 mode=${state.chatMode}`);
+            return res.status(200).json({ ok: true, ...state });
+        } catch (error) {
+            return res.status(400).json({ ok: false, error: sanitizeLogText(error?.message || '保存单对话提示词失败') });
+        }
+    });
+
+    router.post('/prompt-layers/tail-next', async (req, res) => {
+        try {
+            const bridge = getBridge(req);
+            const body = req.body && typeof req.body === 'object' ? req.body : {};
+            const pending = await bridge.promptLayersStore.setNextTailPending(
+                body.chatKey || body.conversationKey || '',
+                Boolean(body.pending)
+            );
+            return res.status(200).json({ ok: true, nextTailPending: pending });
+        } catch (error) {
+            return res.status(400).json({ ok: false, error: sanitizeLogText(error?.message || '更新下轮尾部提醒预约失败') });
+        }
+    });
+
+    router.get('/prompt-inspector', (req, res) => {
+        try {
+            const bridge = getBridge(req);
+            const turnId = String(req.query?.turnId || '').trim();
+            res.set('Cache-Control', 'no-store');
+            if (turnId) {
+                const snapshot = bridge.getPromptSnapshot(turnId);
+                return res.status(200).json({ ok: true, snapshot });
+            }
+            return res.status(200).json({
+                ok: true,
+                latest: bridge.getPromptSnapshot(''),
+                items: bridge.listPromptSnapshots(req.query?.limit || 20)
+            });
+        } catch (error) {
+            return res.status(500).json({ ok: false, error: sanitizeLogText(error?.message || '读取提示词查看器失败') });
+        }
+    });
+
+    router.get('/diagnostics', (req, res) => {
+        try {
+            const bridge = getBridge(req);
+            res.set('Cache-Control', 'no-store');
+            return res.status(200).json({ ok: true, logs: bridge.getDiagnostics(req.query?.limit || 100) });
+        } catch (error) {
+            return res.status(500).json({ ok: false, error: sanitizeLogText(error?.message || '读取诊断日志失败') });
+        }
+    });
+
+    router.post('/diagnostics/clear', (req, res) => {
+        const bridge = getBridge(req);
+        bridge.clearDiagnostics();
+        return res.status(200).json({ ok: true });
+    });
+
     router.post('/chat', async (req, res) => {
         const bridge = getBridge(req);
         const ledger = getLedger(req);
@@ -397,9 +501,12 @@ export async function init(router, options = {}) {
                     reasoningEffort: body.reasoningEffort,
                     assistantName: body.assistantName,
                     resetSession: Boolean(body.resetSession),
+                    sessionPolicy: String(body.sessionPolicy || 'incremental'),
                     deduplicateTrailingNotes: Boolean(body.deduplicateTrailingNotes),
                     trailingDedupMode: String(body.trailingDedupMode || ''),
                     trailingRefreshInterval: Number(body.trailingRefreshInterval) || 0,
+                    forceRefreshTrailing: Boolean(body.forceRefreshTrailing),
+                    expandedToolItems: Array.isArray(body.expandedToolItems) ? body.expandedToolItems : null,
                     timeoutMs: body.timeoutMs,
                     signal: controller.signal,
                     onEvent: (event) => {
@@ -490,9 +597,12 @@ export async function init(router, options = {}) {
                 reasoningEffort: body.reasoningEffort,
                 assistantName: body.assistantName,
                 resetSession: Boolean(body.resetSession),
+                sessionPolicy: String(body.sessionPolicy || 'incremental'),
                 deduplicateTrailingNotes: Boolean(body.deduplicateTrailingNotes),
                 trailingDedupMode: String(body.trailingDedupMode || ''),
                 trailingRefreshInterval: Number(body.trailingRefreshInterval) || 0,
+                forceRefreshTrailing: Boolean(body.forceRefreshTrailing),
+                expandedToolItems: Array.isArray(body.expandedToolItems) ? body.expandedToolItems : null,
                 timeoutMs: body.timeoutMs,
                 signal: controller.signal,
                 onEvent: (event) => {

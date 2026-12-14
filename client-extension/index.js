@@ -23,16 +23,20 @@ import {
 const MODULE_KEY = 'antigravity_acp';
 const CONSOLE_TAB_STORAGE_KEY = 'st_acp_console_tab';
 const CONSOLE_PERIOD_STORAGE_KEY = 'st_acp_usage_period';
+const STATUSBAR_COLLAPSED_STORAGE_KEY = 'st_acp_statusbar_collapsed';
 const DEFAULT_SETTINGS = Object.freeze({
     allowQuietTasks: false,
     defaultReasoningEffort: '',
-    deduplicateTrailingNotes: false,
-    trailingDedupMode: 'off',
-    trailingRefreshInterval: 5,
+    sessionPolicy: 'incremental', // 'incremental' | 'auto_clean' | 'stateless'
+    deduplicateTrailingNotes: true,
+    trailingDedupMode: 'balanced',
+    trailingRefreshInterval: 0,
     autoRolloverEnabled: false,
     rolloverFloorInterval: 30,
+    rolloverContextTokens: 300000,
     rolloverKeepFloors: 4,
-    rolloverSummaryPrompt: ''
+    rolloverSummaryPrompt: '',
+    showStatusBar: true
 });
 
 const readStoredPref = (key, allowed, fallback) => {
@@ -53,7 +57,7 @@ const state = {
     authBusy: false,
     rolloverBusy: false,
     consoleOpen: false,
-    consoleTab: readStoredPref(CONSOLE_TAB_STORAGE_KEY, ['usage', 'details', 'settings'], 'usage'),
+    consoleTab: readStoredPref(CONSOLE_TAB_STORAGE_KEY, ['usage', 'details', 'settings', 'prompts', 'diagnostics'], 'usage'),
     usagePeriod: readStoredPref(CONSOLE_PERIOD_STORAGE_KEY, ['today', '7d', '30d', 'all'], 'today'),
     usageLoading: false,
     usageError: '',
@@ -66,6 +70,7 @@ const state = {
     tierName: '',
     authMethods: [],
     selectedAuthMethod: 'oauth-personal',
+    models: [],
     modelsCount: 0,
     activeSessions: 0,
     quota: null,
@@ -73,12 +78,26 @@ const state = {
     error: '',
     lastSessionId: '',
     lastSessionReused: false,
+    lastTurnAt: 0,
+    needsSessionRefresh: false,
+    nextTailPending: false,
     lastUsage: null,
     lastContextUsage: null,
     lastChunkCount: 0,
     pendingAuthUrl: '',
     pendingLoginSessionId: '',
-    pendingAuthMessage: ''
+    pendingAuthMessage: '',
+    statusBarCollapsed: readStoredPref(STATUSBAR_COLLAPSED_STORAGE_KEY, ['0', '1'], '0') === '1',
+    // 提示词编排 & 工具提示词库
+    promptLayers: null,
+    promptLayersLoading: false,
+    promptScope: 'global', // 'global' | 'chat'
+    promptEditorMode: 'visual', // 'visual' | 'raw'
+    promptLayersDirty: false,
+    promptDraft: null,
+    // 诊断日志
+    diagnostics: [],
+    diagnosticsLoading: false
 };
 
 const getContextSafe = () => {
@@ -99,9 +118,12 @@ const getExtSettings = () => {
     const target = ctx.extensionSettings[MODULE_KEY];
     if (typeof target.allowQuietTasks !== 'boolean') target.allowQuietTasks = false;
     if (typeof target.defaultReasoningEffort !== 'string') target.defaultReasoningEffort = '';
-    if (typeof target.deduplicateTrailingNotes !== 'boolean') target.deduplicateTrailingNotes = false;
+    if (!['incremental', 'auto_clean', 'stateless'].includes(String(target.sessionPolicy || ''))) {
+        target.sessionPolicy = DEFAULT_SETTINGS.sessionPolicy;
+    }
+    if (typeof target.deduplicateTrailingNotes !== 'boolean') target.deduplicateTrailingNotes = DEFAULT_SETTINGS.deduplicateTrailingNotes;
     if (!['off', 'balanced', 'full'].includes(String(target.trailingDedupMode || ''))) {
-        target.trailingDedupMode = target.deduplicateTrailingNotes ? 'full' : 'off';
+        target.trailingDedupMode = target.deduplicateTrailingNotes ? 'balanced' : 'off';
     }
     if (!Number.isFinite(Number(target.trailingRefreshInterval)) || Number(target.trailingRefreshInterval) < 0) {
         target.trailingRefreshInterval = DEFAULT_SETTINGS.trailingRefreshInterval;
@@ -109,10 +131,15 @@ const getExtSettings = () => {
         target.trailingRefreshInterval = Math.max(0, Math.min(50, Math.round(Number(target.trailingRefreshInterval))));
     }
     if (typeof target.autoRolloverEnabled !== 'boolean') target.autoRolloverEnabled = false;
-    if (!Number.isFinite(Number(target.rolloverFloorInterval)) || Number(target.rolloverFloorInterval) < 4) {
+    if (!Number.isFinite(Number(target.rolloverFloorInterval)) || Number(target.rolloverFloorInterval) < 0) {
         target.rolloverFloorInterval = DEFAULT_SETTINGS.rolloverFloorInterval;
     } else {
-        target.rolloverFloorInterval = Math.max(4, Math.min(500, Math.round(Number(target.rolloverFloorInterval))));
+        target.rolloverFloorInterval = Math.max(0, Math.min(500, Math.round(Number(target.rolloverFloorInterval))));
+    }
+    if (!Number.isFinite(Number(target.rolloverContextTokens)) || Number(target.rolloverContextTokens) < 0) {
+        target.rolloverContextTokens = DEFAULT_SETTINGS.rolloverContextTokens;
+    } else {
+        target.rolloverContextTokens = Math.max(0, Math.min(1_000_000, Math.round(Number(target.rolloverContextTokens))));
     }
     if (!Number.isFinite(Number(target.rolloverKeepFloors)) || Number(target.rolloverKeepFloors) < 0) {
         target.rolloverKeepFloors = DEFAULT_SETTINGS.rolloverKeepFloors;
@@ -120,6 +147,7 @@ const getExtSettings = () => {
         target.rolloverKeepFloors = Math.max(0, Math.min(20, Math.round(Number(target.rolloverKeepFloors))));
     }
     if (typeof target.rolloverSummaryPrompt !== 'string') target.rolloverSummaryPrompt = '';
+    if (typeof target.showStatusBar !== 'boolean') target.showStatusBar = true;
     return target;
 };
 
@@ -210,6 +238,32 @@ const notify = (type, message) => {
     }
 };
 
+const expandStMacros = (text) => {
+    const raw = String(text ?? '');
+    if (!raw || !raw.includes('{{')) return raw;
+    const ctx = getContextSafe();
+    try {
+        if (typeof ctx?.substituteParams === 'function') {
+            return String(ctx.substituteParams(raw));
+        }
+    } catch { }
+    const charName = String(ctx?.name2 || '').trim();
+    const userName = String(ctx?.name1 || '').trim();
+    return raw
+        .replace(/\{\{char\}\}/gi, charName || '{{char}}')
+        .replace(/\{\{user\}\}/gi, userName || '{{user}}');
+};
+
+const getExpandedToolItemsForTurn = () => {
+    const effective = state.promptLayers?.effective;
+    const items = Array.isArray(effective?.toolPrompts?.items) ? effective.toolPrompts.items : [];
+    if (!items.length) return null;
+    return items.map(it => ({
+        ...it,
+        content: expandStMacros(it.content || '')
+    }));
+};
+
 // 尽早挂载 fetch 拦截器（模块顶层执行，loading_order: 1），防止首屏自动连检漏过。
 const originalFetch = window.fetch.bind(window);
 if (!window.__ST_ACP_FETCH_PATCHED__) {
@@ -223,10 +277,13 @@ if (!window.__ST_ACP_FETCH_PATCHED__) {
         getChatLabel: getCurrentChatLabel,
         getAssistantName: getCurrentAssistantName,
         getRolloverSummary: getActiveRolloverSummary,
+        getExpandedToolItems: getExpandedToolItemsForTurn,
         onSessionEvent: (info) => {
             state.lastSessionId = String(info?.sessionId || '');
             state.lastSessionReused = Boolean(info?.reused);
+            state.lastTurnAt = Date.now();
             state.lastChunkCount = Number(info?.chunked?.chunkCount) || 0;
+            if (!state.lastSessionReused) state.needsSessionRefresh = false;
             renderAllPanels();
         },
         onUsageEvent: (usage) => {
@@ -728,6 +785,8 @@ const maybeAutoRolloverBeforeGeneration = async (type, dryRun) => {
     const plan = collectRolloverPlan(ctx.chat, {
         keepFloors: settings.rolloverKeepFloors,
         triggerInterval: settings.rolloverFloorInterval,
+        contextUsed: Number(state.lastContextUsage?.used) || 0,
+        contextTriggerTokens: settings.rolloverContextTokens,
         excludeLastUserMessage: true,
         includeManual: false
     });
@@ -735,7 +794,10 @@ const maybeAutoRolloverBeforeGeneration = async (type, dryRun) => {
 
     state.rolloverBusy = true;
     renderAllPanels();
-    notify('info', `当前未归档楼层已达 ${plan.priorVisibleCount} 楼，正在静默总结前 ${plan.summarizeIndices.length} 楼并无缝开启新会话...`);
+    const triggerDesc = plan.triggerReason === 'context_tokens'
+        ? `上下文占用已达 ${formatCompactTokens(state.lastContextUsage?.used || 0)}`
+        : `当前未归档楼层已达 ${plan.priorVisibleCount} 楼`;
+    notify('info', `${triggerDesc}，正在静默总结前 ${plan.summarizeIndices.length} 楼并无缝开启新会话...`);
     try {
         const newSummary = await generateRolloverSummaryText(plan, ctx);
         const { hiddenNow } = await applyRolloverAndResetSession({
@@ -1069,6 +1131,295 @@ const renderConsoleUsageTabHtml = () => {
     `;
 };
 
+const formatElapsedShort = (ts) => {
+    const n = Number(ts) || 0;
+    if (!n) return '-';
+    const sec = Math.max(0, Math.floor((Date.now() - n) / 1000));
+    if (sec < 60) return `${sec}s`;
+    const min = Math.floor(sec / 60);
+    if (min < 60) return `${min}m`;
+    const hr = Math.floor(min / 60);
+    return `${hr}h${min % 60}m`;
+};
+
+const utf8ByteLen = (str) => {
+    try { return new TextEncoder().encode(String(str ?? '')).length; }
+    catch { return String(str ?? '').length; }
+};
+
+const refreshModelsList = async () => {
+    try {
+        const res = await apiRequest('/models');
+        if (Array.isArray(res?.models)) {
+            state.models = res.models;
+            state.modelsCount = res.models.length;
+        }
+    } catch { }
+};
+
+const refreshSessionInfo = async () => {
+    try {
+        const res = await apiRequest(`/session-info?chatKey=${encodeURIComponent(getCurrentConversationKey())}`);
+        if (res?.ok) {
+            state.lastSessionId = String(res.sessionId || '');
+            state.lastTurnAt = Number(res.lastTurnAt) || 0;
+            state.needsSessionRefresh = Boolean(res.needsSessionRefresh);
+            state.nextTailPending = Boolean(res.nextTailPending);
+            if (res.lastContextUsage && res.lastContextUsage.size > 0) {
+                state.lastContextUsage = res.lastContextUsage;
+            }
+            renderAllPanels();
+        }
+    } catch { }
+};
+
+const cloneDraftProfile = (p) => JSON.parse(JSON.stringify(p || {
+    agentsMd: '',
+    systemPrompt: '',
+    tailReminder: { mode: 'off', interval: 5, content: '', includeFullPreset: false },
+    toolPrompts: { mode: 'md', readMode: 'mandatory', items: [] }
+}));
+
+const syncPromptDraftFromState = () => {
+    if (!state.promptLayers) return;
+    if (state.promptScope === 'chat') {
+        const src = state.promptLayers.chatMode === 'custom'
+            ? (state.promptLayers.chatProfile || state.promptLayers.effective)
+            : state.promptLayers.global;
+        state.promptDraft = cloneDraftProfile(src);
+    } else {
+        state.promptDraft = cloneDraftProfile(state.promptLayers.global);
+    }
+    state.promptLayersDirty = false;
+};
+
+const refreshPromptLayers = async ({ silent = false } = {}) => {
+    state.promptLayersLoading = true;
+    try {
+        const res = await apiRequest(`/prompt-layers?chatKey=${encodeURIComponent(getCurrentConversationKey())}`);
+        if (res?.ok) {
+            state.promptLayers = res;
+            state.nextTailPending = Boolean(res.nextTailPending);
+            if (!state.promptLayersDirty || !state.promptDraft) {
+                syncPromptDraftFromState();
+            }
+        }
+        return res;
+    } catch (error) {
+        if (!silent) notify('error', error?.message || '读取提示词编排失败');
+        return null;
+    } finally {
+        state.promptLayersLoading = false;
+        if (state.consoleOpen && state.consoleTab === 'prompts') renderConsoleModal({ force: false });
+        renderStatusBar();
+    }
+};
+
+const savePromptLayers = async () => {
+    if (!state.promptDraft) return;
+    try {
+        if (state.promptScope === 'chat') {
+            const res = await apiRequest('/prompt-layers/chat', {
+                method: 'POST',
+                body: {
+                    chatKey: getCurrentConversationKey(),
+                    mode: 'custom',
+                    profile: state.promptDraft
+                }
+            });
+            state.promptLayers = res;
+        } else {
+            const res = await apiRequest('/prompt-layers/global', {
+                method: 'POST',
+                body: { profile: state.promptDraft }
+            });
+            if (state.promptLayers) state.promptLayers.global = res.global;
+            await refreshPromptLayers({ silent: true });
+        }
+        state.promptLayersDirty = false;
+        await refreshSessionInfo();
+        notify('success', state.promptScope === 'chat' ? '已保存当前对话定制提示词' : '已保存全局三层提示词与工具提示词库');
+        renderAllPanels({ forceConsole: true });
+    } catch (error) {
+        notify('error', error?.message || '保存提示词编排失败');
+    }
+};
+
+const toggleNextTailPending = async () => {
+    try {
+        const nextVal = !state.nextTailPending;
+        const res = await apiRequest('/prompt-layers/tail-next', {
+            method: 'POST',
+            body: { chatKey: getCurrentConversationKey(), pending: nextVal }
+        });
+        state.nextTailPending = Boolean(res?.nextTailPending);
+        notify('info', state.nextTailPending ? '已预约：下一轮将触发一次尾部提醒' : '已取消下轮尾部提醒预约');
+        renderAllPanels({ forceConsole: true });
+    } catch (error) {
+        notify('error', error?.message || '更新下轮尾部提醒预约失败');
+    }
+};
+
+const refreshDiagnostics = async ({ silent = false } = {}) => {
+    state.diagnosticsLoading = true;
+    try {
+        const res = await apiRequest('/diagnostics?limit=120');
+        if (res?.ok && Array.isArray(res.logs)) {
+            state.diagnostics = res.logs;
+        }
+    } catch (error) {
+        if (!silent) notify('error', error?.message || '读取诊断日志失败');
+    } finally {
+        state.diagnosticsLoading = false;
+        if (state.consoleOpen && state.consoleTab === 'diagnostics') renderConsoleModal({ force: true });
+    }
+};
+
+const closeInspectorModal = () => {
+    document.getElementById('st_acp_inspector_modal')?.remove();
+};
+
+const openPromptInspectorModal = async (turnId = '') => {
+    closeInspectorModal();
+    try {
+        const query = turnId ? `?turnId=${encodeURIComponent(turnId)}` : '';
+        const res = await apiRequest(`/prompt-inspector${query}`);
+        const snap = turnId ? res?.snapshot : res?.latest;
+        if (!snap) {
+            notify('info', '该轮次暂无内存提示词快照（仅保留本次服务运行期内最近 30 轮）');
+            return;
+        }
+        const overlay = document.createElement('div');
+        overlay.id = 'st_acp_inspector_modal';
+        overlay.className = 'st-acp-modal-backdrop is-top';
+        overlay.innerHTML = `
+            <div class="st-acp-modal-card">
+                <div class="st-acp-modal-header">
+                    <b>🔍 提示词查看器（实发内容与 Diff 省流）</b>
+                    <div class="menu_button" data-inspector-close><i class="fa-solid fa-xmark"></i> 关闭</div>
+                </div>
+                <div class="st-acp-meta" style="margin:0;">
+                    模式 <b>${escapeHtml(snap.mode)}</b> · 原因 <code>${escapeHtml(snap.reuseReason || '-')}</code> ·
+                    原始 ${escapeHtml(Math.round((snap.rawInputBytes || 0) / 1024 * 10) / 10)} KB →
+                    实发 <b>${escapeHtml(Math.round((snap.sentBytes || 0) / 1024 * 10) / 10)} KB</b>
+                    （省流 <b class="st-acp-pct-cell">${escapeHtml(snap.savedPct || 0)}%</b>）
+                    ${snap.tailReminderTriggered ? ' · <span class="st-acp-mini-badge ok">含尾部提醒</span>' : ''}
+                </div>
+                <textarea class="text_pole st-acp-modal-textarea" readonly>${escapeHtml(snap.promptText || '')}</textarea>
+                <div class="st-acp-actions" style="justify-content:flex-end; margin:0;">
+                    <div class="menu_button" data-inspector-copy><i class="fa-solid fa-copy"></i> 复制实发内容</div>
+                    <div class="menu_button" data-inspector-close>关闭</div>
+                </div>
+            </div>
+        `;
+        document.body.appendChild(overlay);
+        overlay.querySelectorAll('[data-inspector-close]').forEach(b => b.addEventListener('click', closeInspectorModal));
+        overlay.addEventListener('click', (ev) => { if (ev.target === overlay) closeInspectorModal(); });
+        overlay.querySelector('[data-inspector-copy]')?.addEventListener('click', async () => {
+            try {
+                await navigator.clipboard.writeText(snap.promptText || '');
+                notify('success', '已复制本轮实发提示词');
+            } catch { notify('warning', '复制失败'); }
+        });
+    } catch (error) {
+        notify('error', error?.message || '读取提示词快照失败');
+    }
+};
+
+const serializeProfileToRaw = (p) => {
+    if (!p) return '';
+    const blocks = [];
+    if (String(p.agentsMd || '').trim()) {
+        blocks.push(`<prompt name="AGENTS.md">\n${String(p.agentsMd).trim()}\n</prompt>`);
+    }
+    if (String(p.systemPrompt || '').trim()) {
+        blocks.push(`<prompt name="systemPrompt">\n${String(p.systemPrompt).trim()}\n</prompt>`);
+    }
+    if (String(p.tailReminder?.content || '').trim()) {
+        blocks.push(`<prompt name="tailReminder">\n${String(p.tailReminder.content).trim()}\n</prompt>`);
+    }
+    return blocks.join('\n\n');
+};
+
+const parseRawToProfile = (rawText, baseProfile) => {
+    const next = cloneDraftProfile(baseProfile);
+    const raw = String(rawText || '');
+    const tagRe = /<prompt\s+name=["']([^"']+)["']\s*>([\s\S]*?)<\/prompt>/gi;
+    let found = false;
+    let match;
+    while ((match = tagRe.exec(raw)) !== null) {
+        found = true;
+        const name = String(match[1] || '').trim().toLowerCase();
+        const body = String(match[2] || '').trim();
+        if (name === 'agents.md' || name === 'agents') next.agentsMd = body;
+        else if (name === 'systemprompt' || name === 'system') next.systemPrompt = body;
+        else if (name === 'tailreminder' || name === 'tail') next.tailReminder.content = body;
+    }
+    if (!found && raw.trim()) {
+        next.agentsMd = raw.trim();
+    }
+    return next;
+};
+
+const extractPromptsFromStPresetObj = (preset) => {
+    const list = Array.isArray(preset?.prompts) ? preset.prompts : [];
+    const out = [];
+    for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        if (item.marker || item.system_prompt === false) continue;
+        const content = String(item.content || '').trim();
+        if (!content || content.length < 10) continue;
+        out.push({
+            id: String(item.identifier || '').trim() || undefined,
+            name: String(item.name || item.identifier || '预设条目').trim().slice(0, 80),
+            description: `导入自酒馆预设 (${item.role || 'system'})`,
+            content,
+            enabled: item.enabled !== false
+        });
+    }
+    return out;
+};
+
+const importActiveStPresetToTools = () => {
+    if (!state.promptDraft) return;
+    const ctx = getContextSafe();
+    const preset = ctx?.chatCompletionSettings;
+    const imported = extractPromptsFromStPresetObj(preset);
+    if (!imported.length) {
+        notify('warning', '未在当前活跃预设中检测到可导入的非空文本条目，可使用「上传预设 JSON」导入');
+        return;
+    }
+    const existing = state.promptDraft.toolPrompts.items || [];
+    const merged = [...existing, ...imported].slice(0, 40);
+    state.promptDraft.toolPrompts.items = merged;
+    state.promptLayersDirty = true;
+    notify('success', `已只读导入 ${imported.length} 条当前预设条目（请点击「保存编排」生效）`);
+    renderConsoleModal({ force: true });
+};
+
+const importPresetJsonFileToTools = (file) => {
+    if (!file || !state.promptDraft) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+        try {
+            const parsed = JSON.parse(String(reader.result || ''));
+            const imported = extractPromptsFromStPresetObj(parsed);
+            if (!imported.length) {
+                notify('warning', '该 JSON 中未找到有效的 SillyTavern prompts 条目');
+                return;
+            }
+            const existing = state.promptDraft.toolPrompts.items || [];
+            state.promptDraft.toolPrompts.items = [...existing, ...imported].slice(0, 40);
+            state.promptLayersDirty = true;
+            notify('success', `已从预设文件导入 ${imported.length} 条规则（请点击「保存编排」生效）`);
+            renderConsoleModal({ force: true });
+        } catch {
+            notify('error', '解析预设 JSON 失败，请确认文件格式正确');
+        }
+    };
+    reader.readAsText(file, 'utf-8');
+};
+
 const renderConsoleDetailsTabHtml = () => {
     const dash = state.usageDashboard;
     const recent = Array.isArray(dash?.recent) ? dash.recent : [];
@@ -1084,6 +1435,7 @@ const renderConsoleDetailsTabHtml = () => {
 
     return `
         ${renderConsolePeriodBarHtml(`
+            <div class="menu_button" data-acp-action="inspect-latest"><i class="fa-solid fa-magnifying-glass"></i> 最新实发</div>
             <div class="menu_button" data-acp-action="clear-usage"><i class="fa-solid fa-trash-can"></i> 清空明细</div>
         `)}
         ${state.usageError ? `<div class="st-acp-error-box">${escapeHtml(state.usageError)}</div>` : ''}
@@ -1097,8 +1449,10 @@ const renderConsoleDetailsTabHtml = () => {
                             <th>会话</th>
                             <th>输入 / 缓存 / 输出</th>
                             <th>命中率</th>
+                            <th>Diff 省流</th>
                             <th>耗时</th>
                             <th>状态</th>
+                            <th>查看</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -1109,11 +1463,13 @@ const renderConsoleDetailsTabHtml = () => {
                                     <div class="st-acp-cell-main">${escapeHtml(r.chatLabel)}</div>
                                     <div class="st-acp-cell-sub"><code>${escapeHtml(r.modelId)}</code></div>
                                 </td>
-                                <td><span class="st-acp-mini-badge mode-${escapeHtml(r.sessionMode)}">${escapeHtml(modeLabel(r))}</span></td>
+                                <td title="${escapeHtml(r.reuseReason || '')}"><span class="st-acp-mini-badge mode-${escapeHtml(r.sessionMode)}">${escapeHtml(modeLabel(r))}</span></td>
                                 <td class="st-acp-mono">${escapeHtml(formatCompactTokens(r.inputTokens))} / <b class="st-acp-pct-cell">${escapeHtml(formatCompactTokens(r.cachedTokens))}</b> / ${escapeHtml(formatCompactTokens(r.outputTokens))}</td>
                                 <td class="st-acp-pct-cell" title="${r.cacheEstimated ? 'ACP 未返回缓存字段，已按会话前缀本地估算' : 'ACP 原生返回'}">${r.cacheEstimated ? '~' : ''}${r.cacheHitRatePct}%</td>
+                                <td class="st-acp-mono">${r.savedPct > 0 ? `<b class="st-acp-pct-cell">-${r.savedPct}%</b>` : '-'}</td>
                                 <td class="st-acp-mono">${escapeHtml(formatDurationMs(r.durationMs))}</td>
                                 <td>${statusBadge(r)}</td>
+                                <td>${r.turnId ? `<button type="button" class="st-acp-mini-btn" data-acp-inspect-turn="${escapeHtml(r.turnId)}" title="查看本轮实发提示词与 Diff 明细"><i class="fa-solid fa-eye"></i></button>` : '-'}</td>
                             </tr>
                         `).join('')}
                     </tbody>
@@ -1146,7 +1502,7 @@ const renderConsoleSettingsTabHtml = () => {
                 <div class="st-acp-actions" style="margin:0;">
                     ${!isCurrentlyUsingAcp() ? `<div class="menu_button" data-acp-action="switch-acp"><i class="fa-solid fa-bolt"></i> 一键启用 ACP</div>` : ''}
                     <div class="menu_button" data-acp-action="refresh"><i class="fa-solid fa-rotate"></i> 刷新状态与额度</div>
-                    <div class="menu_button" data-acp-action="reset-session"><i class="fa-solid fa-broom"></i> 重置当前会话</div>
+                    <div class="menu_button" data-acp-action="reset-session"><i class="fa-solid fa-broom"></i> 换新会话</div>
                 </div>
             </div>
             ${state.error ? `<div class="st-acp-error-box">${escapeHtml(state.error)}</div>` : ''}
@@ -1159,6 +1515,26 @@ const renderConsoleSettingsTabHtml = () => {
             ${renderLoginBoxHtml()}
         </div>
 
+        <div class="st-acp-rollover-box">
+            <div class="st-acp-rollover-head">
+                <b>会话保鲜策略</b>
+                <span class="st-acp-rollover-stat">${state.lastTurnAt ? `距上轮 ${escapeHtml(formatElapsedShort(state.lastTurnAt))}` : '待对话'}</span>
+            </div>
+            <div class="st-acp-seg">
+                <button type="button" class="st-acp-seg-btn ${settings.sessionPolicy === 'incremental' ? 'is-active' : ''}" data-acp-policy="incremental" title="常规有状态增量 Diff，单次 Swipe / 滑窗均保留缓存">常规增量 · 推荐</button>
+                <button type="button" class="st-acp-seg-btn ${settings.sessionPolicy === 'auto_clean' ? 'is-active' : ''}" data-acp-policy="auto_clean" title="历史分歧 > 1 条或大改时自动洗白重建干净会话">大改自动洗白</button>
+                <button type="button" class="st-acp-seg-btn ${settings.sessionPolicy === 'stateless' ? 'is-active' : ''}" data-acp-policy="stateless" title="每轮新建独立临时会话全量直发，零上下文残留">每轮无状态</button>
+            </div>
+        </div>
+
+        <label class="st-acp-toggle-row" title="在酒馆聊天输入栏上方显示 ACP 底部状态栏胶囊（可随时收起）">
+            <span class="st-acp-toggle-label"><b>底部 ACP 状态栏胶囊</b><span class="st-acp-muted-tag">实时显示模型、思考强度、上下文 %、缓存 % 与额度</span></span>
+            <span class="st-acp-switch-wrap">
+                <input type="checkbox" class="st-acp-switch-input" data-acp-check="show-statusbar" ${settings.showStatusBar ? 'checked' : ''}>
+                <span class="st-acp-switch"></span>
+            </span>
+        </label>
+
         <label class="st-acp-toggle-row" title="开启后将拦截 AutoSummarizer 等后台 quiet 请求，仅允许主对话走 ACP">
             <span class="st-acp-toggle-label"><b>仅主对话走 ACP</b><span class="st-acp-muted-tag">拦截自动总结等后台 quiet 任务，避免风控</span></span>
             <span class="st-acp-switch-wrap">
@@ -1169,17 +1545,17 @@ const renderConsoleSettingsTabHtml = () => {
 
         <div class="st-acp-rollover-box">
             <div class="st-acp-rollover-head">
-                <b>尾注去重</b>
+                <b>尾注去重（三重段落 / 排序块 / 行级 Diff）</b>
                 <span class="st-acp-rollover-stat">${dedupStatusText}</span>
             </div>
             <div class="st-acp-seg">
                 <button type="button" class="st-acp-seg-btn ${settings.trailingDedupMode === 'off' ? 'is-active' : ''}" data-acp-dedup-mode="off" title="每轮全发静态尾注，最稳过审">关闭</button>
-                <button type="button" class="st-acp-seg-btn ${settings.trailingDedupMode === 'balanced' ? 'is-active' : ''}" data-acp-dedup-mode="balanced" title="跳过长规则，保留短格式与破限锚点">均衡 · 推荐</button>
-                <button type="button" class="st-acp-seg-btn ${settings.trailingDedupMode === 'full' ? 'is-active' : ''}" data-acp-dedup-mode="full" title="仅发动态项，最高缓存命中率">极限</button>
+                <button type="button" class="st-acp-seg-btn ${settings.trailingDedupMode === 'balanced' ? 'is-active' : ''}" data-acp-dedup-mode="balanced" title="跳过长静态规则与未变行，保留短格式与核心锚点">均衡 · 推荐</button>
+                <button type="button" class="st-acp-seg-btn ${settings.trailingDedupMode === 'full' ? 'is-active' : ''}" data-acp-dedup-mode="full" title="仅发动态变化行，最高前缀缓存命中率">极限</button>
             </div>
             ${settings.trailingDedupMode !== 'off' ? `
                 <div class="st-acp-inline-input">
-                    <span title="0 表示本会话不定期重申">每几轮重申完整尾注（0=不重申）</span>
+                    <span title="0 表示默认关闭自动重灌，推荐配合「提示词编排 → 尾部提醒」防遗忘">每几轮重申完整尾注（0=不重申）</span>
                     <input type="number" min="0" max="50" step="1" class="text_pole" data-acp-input="trailing-refresh-interval" value="${escapeHtml(settings.trailingRefreshInterval)}">
                 </div>
             ` : ''}
@@ -1187,7 +1563,7 @@ const renderConsoleSettingsTabHtml = () => {
 
         <div class="st-acp-rollover-box">
             <div class="st-acp-rollover-head">
-                <b>长会话总结</b>
+                <b>长会话总结（楼层 + 上下文双条件自动归档）</b>
                 <span class="st-acp-rollover-stat">${escapeHtml(rolloverSummaryStatus)}</span>
             </div>
             <div class="st-acp-rollover-top">
@@ -1199,14 +1575,15 @@ const renderConsoleSettingsTabHtml = () => {
                         <i class="fa-solid fa-scroll"></i> 前情总结
                     </div>
                 </div>
-                <label class="st-acp-switch-wrap is-inline" title="满设定楼层后自动静默总结并开启新 ACP 会话（界面仍保留完整聊天记录）">
+                <label class="st-acp-switch-wrap is-inline" title="满设定楼层或上下文 Token 阈值后自动静默总结并开启新 ACP 会话">
                     <span><b>自动总结</b></span>
                     <input type="checkbox" class="st-acp-switch-input" data-acp-check="auto-rollover" ${settings.autoRolloverEnabled ? 'checked' : ''}>
                     <span class="st-acp-switch"></span>
                 </label>
             </div>
             <div class="st-acp-rollover-inputs" style="${settings.autoRolloverEnabled ? '' : 'grid-template-columns:1fr;'}">
-                ${settings.autoRolloverEnabled ? `<label>触发楼数<input type="number" min="4" max="500" step="1" class="text_pole" data-acp-input="rollover-interval" value="${escapeHtml(settings.rolloverFloorInterval)}"></label>` : ''}
+                ${settings.autoRolloverEnabled ? `<label>触发楼数（0=不限）<input type="number" min="0" max="500" step="1" class="text_pole" data-acp-input="rollover-interval" value="${escapeHtml(settings.rolloverFloorInterval)}"></label>` : ''}
+                ${settings.autoRolloverEnabled ? `<label>触发上下文 Token（0=不限）<input type="number" min="0" max="1000000" step="10000" class="text_pole" data-acp-input="rollover-ctx-tokens" value="${escapeHtml(settings.rolloverContextTokens)}"></label>` : ''}
                 <label>保留最近（楼）<input type="number" min="0" max="20" step="1" class="text_pole" data-acp-input="rollover-keep" value="${escapeHtml(settings.rolloverKeepFloors)}"></label>
             </div>
             <details class="st-acp-rollover-details">
@@ -1217,9 +1594,186 @@ const renderConsoleSettingsTabHtml = () => {
     `;
 };
 
+const renderConsolePromptsTabHtml = () => {
+    if (!state.promptDraft) {
+        return `<div class="st-acp-empty-hint" style="padding:24px 0;">正在加载三层提示词编排与工具提示词库...</div>`;
+    }
+    const p = state.promptDraft;
+    const chatMode = state.promptLayers?.chatMode || 'inherit';
+    const agentsBytes = utf8ByteLen(p.agentsMd || '');
+    const tr = p.tailReminder || { mode: 'off', interval: 5, content: '', includeFullPreset: false };
+    const tp = p.toolPrompts || { mode: 'md', readMode: 'mandatory', items: [] };
+    const items = Array.isArray(tp.items) ? tp.items : [];
+
+    return `
+        <div class="st-acp-console-toolbar">
+            <div class="st-acp-actions" style="margin:0;">
+                <div class="st-acp-period-seg" style="grid-template-columns:repeat(2, auto);">
+                    <button type="button" class="st-acp-seg-btn ${state.promptScope === 'global' ? 'is-active' : ''}" data-acp-prompt-scope="global">全局默认</button>
+                    <button type="button" class="st-acp-seg-btn ${state.promptScope === 'chat' ? 'is-active' : ''}" data-acp-prompt-scope="chat">当前对话 (${chatMode === 'custom' ? '已定制' : '跟随全局'})</button>
+                </div>
+                <div class="st-acp-period-seg" style="grid-template-columns:repeat(2, auto);">
+                    <button type="button" class="st-acp-seg-btn ${state.promptEditorMode === 'visual' ? 'is-active' : ''}" data-acp-prompt-editor="visual">可视化</button>
+                    <button type="button" class="st-acp-seg-btn ${state.promptEditorMode === 'raw' ? 'is-active' : ''}" data-acp-prompt-editor="raw">Raw</button>
+                </div>
+            </div>
+            <div class="st-acp-actions" style="margin:0;">
+                ${state.promptScope === 'chat' && chatMode === 'inherit'
+                    ? `<div class="menu_button" data-acp-action="prompt-copy-global"><i class="fa-solid fa-clone"></i> 从全局复制并定制</div>`
+                    : ''}
+                ${state.promptScope === 'chat' && chatMode === 'custom'
+                    ? `<div class="menu_button" data-acp-action="prompt-reset-inherit"><i class="fa-solid fa-rotate-left"></i> 恢复跟随全局</div>`
+                    : ''}
+                <div class="menu_button st-acp-btn-primary" data-acp-action="prompt-save">
+                    <i class="fa-solid fa-floppy-disk"></i> 保存编排${state.promptLayersDirty ? ' *' : ''}
+                </div>
+            </div>
+        </div>
+
+        ${state.needsSessionRefresh ? `
+            <div class="st-acp-error-box" style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                <span>已修改系统层（systemPrompt）或原生 Skill 配置，对当前已有会话需点击「换新会话」生效。</span>
+                <div class="menu_button" data-acp-action="reset-session"><i class="fa-solid fa-sparkles"></i> 立即换新会话</div>
+            </div>
+        ` : ''}
+
+        ${state.promptEditorMode === 'raw' ? `
+            <div class="st-acp-section-box" style="margin-top:0;">
+                <div class="st-acp-rollover-head">
+                    <b>Raw 双模式编辑器</b>
+                    <span class="st-acp-muted-tag">支持 &lt;prompt name="AGENTS.md | systemPrompt | tailReminder"&gt; 闭合标签</span>
+                </div>
+                <textarea class="text_pole st-acp-prompt-textarea" style="min-height:260px; font-family:monospace;" data-acp-layer-raw>${escapeHtml(serializeProfileToRaw(p))}</textarea>
+            </div>
+        ` : `
+            <div class="st-acp-section-box" style="margin-top:0;">
+                <div class="st-acp-rollover-head">
+                    <b>1. AGENTS.md（最高优先级硬规则 · 工作区隔离）</b>
+                    <span class="st-acp-rollover-stat">${agentsBytes} / 24,000 B</span>
+                </div>
+                <textarea class="text_pole st-acp-prompt-textarea" data-acp-layer-field="agentsMd" placeholder="放置最高优先级的硬性铁律（建议开新对话前配置，中途修改会令当次前缀缓存重算）...">${escapeHtml(p.agentsMd || '')}</textarea>
+            </div>
+
+            <div class="st-acp-section-box">
+                <div class="st-acp-rollover-head">
+                    <b>2. systemPrompt（系统层 · 新建会话写入）</b>
+                    <span class="st-acp-muted-tag">追加在内置禁工具护栏之后，不覆盖护栏</span>
+                </div>
+                <textarea class="text_pole st-acp-prompt-textarea" data-acp-layer-field="systemPrompt" placeholder="放置文风、人称、叙事结构等稳定系统要求...">${escapeHtml(p.systemPrompt || '')}</textarea>
+            </div>
+
+            <div class="st-acp-section-box">
+                <div class="st-acp-rollover-head">
+                    <b>3. 尾部提醒（回复前敲黑板 · 不破坏前缀缓存）</b>
+                    <div class="st-acp-actions" style="margin:0;">
+                        <div class="menu_button ${state.nextTailPending ? 'st-acp-btn-primary' : ''}" data-acp-action="toggle-tail-next">
+                            <i class="fa-solid fa-bell"></i> ${state.nextTailPending ? '已预约下轮触发（点击取消）' : '预约下轮触发一次'}
+                        </div>
+                    </div>
+                </div>
+                <div class="st-acp-period-seg" style="display:grid; width:100%; grid-template-columns:repeat(4, minmax(0, 1fr)); margin-bottom:8px;">
+                    <button type="button" class="st-acp-seg-btn ${tr.mode === 'off' ? 'is-active' : ''}" data-acp-tail-mode="off">关闭</button>
+                    <button type="button" class="st-acp-seg-btn ${tr.mode === 'every' ? 'is-active' : ''}" data-acp-tail-mode="every">每轮</button>
+                    <button type="button" class="st-acp-seg-btn ${tr.mode === 'interval' ? 'is-active' : ''}" data-acp-tail-mode="interval">隔 N 轮</button>
+                    <button type="button" class="st-acp-seg-btn ${tr.mode === 'manual' ? 'is-active' : ''}" data-acp-tail-mode="manual">仅手动</button>
+                </div>
+                <div class="st-acp-rollover-top" style="margin-bottom:6px;">
+                    ${tr.mode === 'interval' ? `
+                        <label class="st-acp-inline-input" style="margin:0;">
+                            <span>间隔轮数</span>
+                            <input type="number" min="2" max="50" step="1" class="text_pole" data-acp-tail-interval value="${escapeHtml(tr.interval || 5)}">
+                        </label>
+                    ` : '<span></span>'}
+                    <label class="st-acp-switch-wrap is-inline">
+                        <span>触发时同时重灌完整尾注</span>
+                        <input type="checkbox" class="st-acp-switch-input" data-acp-tail-full ${tr.includeFullPreset ? 'checked' : ''}>
+                        <span class="st-acp-switch"></span>
+                    </label>
+                </div>
+                <textarea class="text_pole st-acp-prompt-textarea" data-acp-layer-field="tailContent" placeholder="每次触发时在模型回复前送达的防遗忘提醒（如格式检查、字数/视角要求）...">${escapeHtml(tr.content || '')}</textarea>
+            </div>
+        `}
+
+        <div class="st-acp-section-box">
+            <div class="st-acp-rollover-head">
+                <b>只读工具提示词库 & 原生 Skill（v0.0.3 · 白名单 read_file）</b>
+                <div class="st-acp-actions" style="margin:0;">
+                    <div class="menu_button" data-acp-action="tool-import-active" title="只读导入当前活跃酒馆预设中的文本条目"><i class="fa-solid fa-file-import"></i> 导入当前预设</div>
+                    <label class="menu_button" style="cursor:pointer;" title="上传 SillyTavern 预设 JSON 文件导入">
+                        <i class="fa-solid fa-upload"></i> 上传 JSON
+                        <input type="file" accept=".json,application/json" style="display:none;" data-acp-tool-upload>
+                    </label>
+                    <div class="menu_button" data-acp-action="tool-add-item"><i class="fa-solid fa-plus"></i> 新建条目</div>
+                </div>
+            </div>
+            <div class="st-acp-rollover-top" style="margin:6px 0 8px;">
+                <div class="st-acp-seg" style="flex:1; min-width:220px;">
+                    <button type="button" class="st-acp-seg-btn ${tp.mode === 'md' ? 'is-active' : ''}" data-acp-tool-mode="md">标准 .md</button>
+                    <button type="button" class="st-acp-seg-btn ${tp.mode === 'skill_md' ? 'is-active' : ''}" data-acp-tool-mode="skill_md">SKILL.md 封装</button>
+                    <button type="button" class="st-acp-seg-btn ${tp.mode === 'native_skill' ? 'is-active' : ''}" data-acp-tool-mode="native_skill">原生 Skill</button>
+                </div>
+                <div class="st-acp-period-seg" style="grid-template-columns:repeat(2, auto);">
+                    <button type="button" class="st-acp-seg-btn ${tp.readMode === 'mandatory' ? 'is-active' : ''}" data-acp-tool-read="mandatory">强制读取</button>
+                    <button type="button" class="st-acp-seg-btn ${tp.readMode === 'on_demand' ? 'is-active' : ''}" data-acp-tool-read="on_demand">按需读取</button>
+                </div>
+            </div>
+            ${items.length ? `
+                <div class="st-acp-tool-list">
+                    ${items.map((item, idx) => `
+                        <div class="st-acp-tool-item" data-tool-idx="${idx}">
+                            <div class="st-acp-rollover-head" style="margin-bottom:6px;">
+                                <label class="st-acp-switch-wrap is-inline" style="flex:1; min-width:0;">
+                                    <input type="checkbox" class="st-acp-switch-input" data-acp-tool-enable="${idx}" ${item.enabled !== false ? 'checked' : ''}>
+                                    <span class="st-acp-switch"></span>
+                                    <input type="text" class="text_pole" style="flex:1; min-width:100px; margin:0;" data-acp-tool-name="${idx}" value="${escapeHtml(item.name || '')}" placeholder="条目名称">
+                                </label>
+                                <div class="menu_button" data-acp-tool-del="${idx}" title="删除条目"><i class="fa-solid fa-trash-can"></i></div>
+                            </div>
+                            <input type="text" class="text_pole" style="width:100%; margin:0 0 6px; font-size:0.84em;" data-acp-tool-desc="${idx}" value="${escapeHtml(item.description || '')}" placeholder="简短描述（用于目录索引 / SKILL.md description）">
+                            <textarea class="text_pole st-acp-prompt-textarea" style="min-height:64px; margin:0;" data-acp-tool-content="${idx}" placeholder="提示词正文（发包前自动展开 {{char}} / {{user}} 等酒馆宏）...">${escapeHtml(item.content || '')}</textarea>
+                        </div>
+                    `).join('')}
+                </div>
+            ` : '<div class="st-acp-empty-hint">暂无只读工具提示词条目。启用后仅对隔离工作区只读提示词目录放行 read_file，平时零占用对话上下文。</div>'}
+        </div>
+    `;
+};
+
+const renderConsoleDiagnosticsTabHtml = () => {
+    const logs = Array.isArray(state.diagnostics) ? state.diagnostics : [];
+    return `
+        <div class="st-acp-console-toolbar">
+            <span class="st-acp-muted-tag">仅记录脱敏运行事件与缓存诊断，绝不包含任何提示词或对话正文。</span>
+            <div class="st-acp-actions" style="margin:0;">
+                <div class="menu_button" data-acp-action="refresh-diagnostics"><i class="fa-solid fa-rotate ${state.diagnosticsLoading ? 'fa-spin' : ''}"></i> 刷新</div>
+                <div class="menu_button" data-acp-action="copy-diagnostics"><i class="fa-solid fa-copy"></i> 一键复制</div>
+                <div class="menu_button" data-acp-action="clear-diagnostics"><i class="fa-solid fa-trash-can"></i> 清空</div>
+            </div>
+        </div>
+        <div class="st-acp-table-wrap">
+            ${logs.length ? `
+                <table class="st-acp-table">
+                    <thead><tr><th>时间</th><th>级别</th><th>分类</th><th>摘要</th></tr></thead>
+                    <tbody>
+                        ${logs.map(l => `
+                            <tr>
+                                <td class="st-acp-mono">${escapeHtml(formatTimeShort(l.ts))}</td>
+                                <td><span class="st-acp-mini-badge ${l.level === 'error' ? 'err' : (l.level === 'warn' ? 'warn' : 'ok')}">${escapeHtml(l.level)}</span></td>
+                                <td><code>${escapeHtml(l.category)}</code></td>
+                                <td>${escapeHtml(l.summary)}${l.meta && Object.keys(l.meta).length ? ` <span class="st-acp-muted-tag">${escapeHtml(JSON.stringify(l.meta))}</span>` : ''}</td>
+                            </tr>
+                        `).join('')}
+                    </tbody>
+                </table>
+            ` : '<div class="st-acp-empty-hint" style="padding:24px 0;">暂无诊断日志。</div>'}
+        </div>
+    `;
+};
+
 const closeConsoleModal = () => {
     state.consoleOpen = false;
     document.getElementById('st_acp_console_modal')?.remove();
+    renderStatusBar();
 };
 
 const renderConsoleModal = ({ force = false } = {}) => {
@@ -1247,13 +1801,18 @@ const renderConsoleModal = ({ force = false } = {}) => {
 
     const { badgeClass, badgeText } = getStatusBadgeInfo();
     const tabs = [
-        { id: 'usage', icon: 'fa-chart-pie', label: '用量与缓存' },
+        { id: 'usage', icon: 'fa-chart-pie', label: '用量统计' },
         { id: 'details', icon: 'fa-list-ul', label: '调用明细' },
-        { id: 'settings', icon: 'fa-sliders', label: '设置与开关' }
+        { id: 'settings', icon: 'fa-sliders', label: '控制中心' },
+        { id: 'prompts', icon: 'fa-layer-group', label: '提示词编排' },
+        { id: 'diagnostics', icon: 'fa-stethoscope', label: '诊断日志' }
     ];
-    const bodyHtml = state.consoleTab === 'details'
-        ? renderConsoleDetailsTabHtml()
-        : (state.consoleTab === 'settings' ? renderConsoleSettingsTabHtml() : renderConsoleUsageTabHtml());
+    let bodyHtml;
+    if (state.consoleTab === 'details') bodyHtml = renderConsoleDetailsTabHtml();
+    else if (state.consoleTab === 'settings') bodyHtml = renderConsoleSettingsTabHtml();
+    else if (state.consoleTab === 'prompts') bodyHtml = renderConsolePromptsTabHtml();
+    else if (state.consoleTab === 'diagnostics') bodyHtml = renderConsoleDiagnosticsTabHtml();
+    else bodyHtml = renderConsoleUsageTabHtml();
 
     overlay.innerHTML = `
         <div class="st-acp-modal-card st-acp-console-card" role="dialog" aria-label="Google Antigravity ACP 控制台">
@@ -1282,16 +1841,120 @@ const renderConsoleModal = ({ force = false } = {}) => {
 };
 
 const openConsoleModal = (tab = '') => {
-    if (tab && ['usage', 'details', 'settings'].includes(tab)) {
+    if (tab && ['usage', 'details', 'settings', 'prompts', 'diagnostics'].includes(tab)) {
         state.consoleTab = tab;
         writeStoredPref(CONSOLE_TAB_STORAGE_KEY, tab);
     }
     state.consoleOpen = true;
     renderConsoleModal({ force: true });
+    renderStatusBar();
     void refreshUsageDashboard({ silent: true });
+    void refreshSessionInfo();
+    if (state.consoleTab === 'prompts' || !state.promptLayers) {
+        void refreshPromptLayers({ silent: true });
+    }
+    if (state.consoleTab === 'diagnostics') {
+        void refreshDiagnostics({ silent: true });
+    }
     if (state.status === 'unknown' || state.quota === null) {
         void refreshStatus({ includeQuota: true, refresh: false, silent: true });
     }
+};
+
+const getQuotaCapsuleText = () => {
+    if (!Array.isArray(state.quota) || !state.quota.length) return '';
+    let p5h = null;
+    let pWeek = null;
+    for (const g of state.quota) {
+        for (const b of (g.buckets || [])) {
+            const pct = Math.max(0, Math.min(100, Math.round((Number(b.remainingFraction) || 0) * 100)));
+            if (b.window === '5h' && (p5h === null || pct < p5h)) p5h = pct;
+            if (b.window === 'weekly' && (pWeek === null || pct < pWeek)) pWeek = pct;
+        }
+    }
+    const parts = [];
+    if (p5h !== null) parts.push(`5h:${p5h}%`);
+    if (pWeek !== null) parts.push(`周:${pWeek}%`);
+    return parts.join(' ');
+};
+
+const renderStatusBar = () => {
+    const host = document.getElementById('st_acp_status_bar');
+    if (!host) return;
+    const settings = getExtSettings();
+    if (!settings.showStatusBar || !isCurrentlyUsingAcp()) {
+        host.style.display = 'none';
+        return;
+    }
+    host.style.display = '';
+
+    const dotCls = state.authenticated ? 'is-ok' : (state.status === 'error' || state.status === 'binary_missing' ? 'is-err' : 'is-warn');
+    const ctxPct = state.lastContextUsage?.size > 0
+        ? `${Math.round((state.lastContextUsage.used / state.lastContextUsage.size) * 100)}%`
+        : '-';
+    const cachePct = state.lastUsage ? `${state.lastUsage.cacheEstimated ? '~' : ''}${state.lastUsage.hitRatePct}%` : '-';
+    const quotaText = getQuotaCapsuleText();
+    const elapsedText = state.lastTurnAt ? formatElapsedShort(state.lastTurnAt) : '';
+
+    if (state.statusBarCollapsed) {
+        host.innerHTML = `
+            <div class="st-acp-sbar is-collapsed">
+                <button type="button" class="st-acp-sbar-pill" data-acp-action="toggle-statusbar-collapse" title="展开 ACP 状态栏">
+                    <span class="st-acp-sbar-dot ${dotCls}"></span>
+                    <span>ACP</span>
+                    ${cachePct !== '-' ? `<span class="st-acp-pct-cell">${escapeHtml(cachePct)}</span>` : ''}
+                    <i class="fa-solid fa-chevron-right"></i>
+                </button>
+                <button type="button" class="st-acp-sbar-pill" data-acp-action="toggle-console" title="打开/关闭 ACP 控制台">
+                    <i class="fa-solid fa-sliders"></i>
+                </button>
+            </div>
+        `;
+        bindCardEvents(host);
+        return;
+    }
+
+    const activeModel = getActiveAcpModel();
+    const modelSelectEl = document.getElementById('model_custom_select');
+    const domModels = modelSelectEl
+        ? [...modelSelectEl.options].map(o => ({ id: o.value, name: o.textContent || o.value })).filter(m => m.id)
+        : [];
+    const modelList = state.models.length ? state.models : domModels;
+
+    host.innerHTML = `
+        <div class="st-acp-sbar">
+            <span class="st-acp-sbar-tag" title="Google Antigravity ACP 在线状态">
+                <span class="st-acp-sbar-dot ${dotCls}"></span><b>ACP</b>
+            </span>
+            ${modelList.length ? `
+                <select class="st-acp-sbar-select" data-acp-sbar-model title="直切 ACP 模型">
+                    ${modelList.map(m => `<option value="${escapeHtml(m.id)}" ${m.id === activeModel ? 'selected' : ''}>${escapeHtml(m.name || m.id)}</option>`).join('')}
+                </select>
+            ` : ''}
+            <select class="st-acp-sbar-select is-effort" data-acp-sbar-effort title="思考强度（长对话中建议固定，切换会重算前缀缓存）">
+                <option value="" ${!settings.defaultReasoningEffort ? 'selected' : ''}>思考:默认</option>
+                <option value="low" ${settings.defaultReasoningEffort === 'low' ? 'selected' : ''}>低</option>
+                <option value="medium" ${settings.defaultReasoningEffort === 'medium' ? 'selected' : ''}>中</option>
+                <option value="high" ${settings.defaultReasoningEffort === 'high' ? 'selected' : ''}>高</option>
+                <option value="max" ${settings.defaultReasoningEffort === 'max' ? 'selected' : ''}>极限</option>
+            </select>
+            <span class="st-acp-sbar-metric" title="上下文占用 / 前缀缓存命中率">上下文 <b>${escapeHtml(ctxPct)}</b> · 缓存 <b class="st-acp-pct-cell">${escapeHtml(cachePct)}</b></span>
+            ${quotaText ? `<span class="st-acp-sbar-metric" title="官方配额剩余">${escapeHtml(quotaText)}</span>` : ''}
+            ${elapsedText ? `<span class="st-acp-sbar-metric" title="距上轮发言耗时（缓存保鲜参考）">距上轮 ${escapeHtml(elapsedText)}</span>` : ''}
+            <div class="st-acp-sbar-right">
+                <button type="button" class="st-acp-sbar-pill ${state.needsSessionRefresh ? 'is-warn' : ''}" data-acp-action="reset-session" title="换新 ACP 会话（清空当前上下文缓存）">
+                    <i class="fa-solid fa-sparkles"></i> 换新
+                </button>
+                <button type="button" class="st-acp-sbar-pill ${state.consoleOpen ? 'is-active' : ''}" data-acp-action="toggle-console" title="打开/关闭 ACP 控制台">
+                    <i class="fa-solid fa-sliders"></i> 控制台
+                </button>
+                <button type="button" class="st-acp-sbar-pill" data-acp-action="toggle-statusbar-collapse" title="收起状态栏">
+                    <i class="fa-solid fa-chevron-left"></i>
+                </button>
+            </div>
+        </div>
+    `;
+    bindCardEvents(host);
 };
 
 const bindCardEvents = (container) => {
@@ -1308,15 +1971,28 @@ const bindCardEvents = (container) => {
                 active.blur();
             }
             if (action === 'open-console') openConsoleModal();
-            else if (action === 'close-console') closeConsoleModal();
-            else if (action === 'refresh-usage') await refreshUsageDashboard();
+            else if (action === 'toggle-console') {
+                if (state.consoleOpen) closeConsoleModal();
+                else openConsoleModal();
+            } else if (action === 'close-console') closeConsoleModal();
+            else if (action === 'toggle-statusbar-collapse') {
+                state.statusBarCollapsed = !state.statusBarCollapsed;
+                writeStoredPref(STATUSBAR_COLLAPSED_STORAGE_KEY, state.statusBarCollapsed ? '1' : '0');
+                renderStatusBar();
+            } else if (action === 'refresh-usage') await refreshUsageDashboard();
             else if (action === 'clear-usage') await clearUsageDashboard();
+            else if (action === 'inspect-latest') await openPromptInspectorModal('');
             else if (action === 'switch-acp') await switchToAcpMode();
             else if (action === 'refresh') {
                 await refreshStatus({ includeQuota: true, refresh: true });
+                await refreshModelsList();
                 if (state.authenticated && isCurrentlyUsingAcp()) triggerStReconnect();
-            } else if (action === 'reset-session') await resetCurrentSession();
-            else if (action === 'login-code') await startLogin({ forceCodeFlow: true });
+            } else if (action === 'reset-session') {
+                await resetCurrentSession();
+                state.needsSessionRefresh = false;
+                state.lastTurnAt = 0;
+                renderAllPanels({ forceConsole: true });
+            } else if (action === 'login-code') await startLogin({ forceCodeFlow: true });
             else if (action === 'login-auto') await startLogin({ forceCodeFlow: false });
             else if (action === 'logout') await logoutAcp();
             else if (action === 'cancel-login') await cancelLogin();
@@ -1333,7 +2009,62 @@ const bindCardEvents = (container) => {
                 await runManualRollover();
             } else if (action === 'edit-summary') {
                 openSummaryEditorModal();
+            } else if (action === 'toggle-tail-next') {
+                await toggleNextTailPending();
+            } else if (action === 'prompt-save') {
+                await savePromptLayers();
+            } else if (action === 'prompt-copy-global') {
+                try {
+                    const res = await apiRequest('/prompt-layers/chat', {
+                        method: 'POST',
+                        body: { chatKey: getCurrentConversationKey(), mode: 'custom', copyFromGlobal: true }
+                    });
+                    state.promptLayers = res;
+                    syncPromptDraftFromState();
+                    notify('success', '已从全局配置复制为当前对话独立定制');
+                    renderConsoleModal({ force: true });
+                } catch (e) { notify('error', e?.message || '复制失败'); }
+            } else if (action === 'prompt-reset-inherit') {
+                try {
+                    const res = await apiRequest('/prompt-layers/chat', {
+                        method: 'POST',
+                        body: { chatKey: getCurrentConversationKey(), mode: 'inherit' }
+                    });
+                    state.promptLayers = res;
+                    syncPromptDraftFromState();
+                    notify('info', '当前对话已恢复跟随全局提示词配置');
+                    renderConsoleModal({ force: true });
+                } catch (e) { notify('error', e?.message || '切换失败'); }
+            } else if (action === 'tool-import-active') {
+                importActiveStPresetToTools();
+            } else if (action === 'tool-add-item') {
+                if (state.promptDraft) {
+                    const list = state.promptDraft.toolPrompts.items || [];
+                    list.push({ id: '', name: `规则 ${list.length + 1}`, description: '', content: '', enabled: true });
+                    state.promptDraft.toolPrompts.items = list;
+                    state.promptLayersDirty = true;
+                    renderConsoleModal({ force: true });
+                }
+            } else if (action === 'refresh-diagnostics') {
+                await refreshDiagnostics();
+            } else if (action === 'clear-diagnostics') {
+                await apiRequest('/diagnostics/clear', { method: 'POST', body: {} }).catch(() => {});
+                state.diagnostics = [];
+                renderConsoleModal({ force: true });
+            } else if (action === 'copy-diagnostics') {
+                try {
+                    const txt = (state.diagnostics || []).map(l => `[${formatTimeShort(l.ts)}] [${l.level}] [${l.category}] ${l.summary} ${l.meta && Object.keys(l.meta).length ? JSON.stringify(l.meta) : ''}`).join('\n');
+                    await navigator.clipboard.writeText(txt || '（无诊断日志）');
+                    notify('success', '已复制脱敏诊断日志');
+                } catch { notify('warning', '复制失败'); }
             }
+        });
+    });
+
+    container.querySelectorAll('[data-acp-inspect-turn]').forEach((btn) => {
+        btn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            void openPromptInspectorModal(btn.getAttribute('data-acp-inspect-turn') || '');
         });
     });
 
@@ -1341,12 +2072,224 @@ const bindCardEvents = (container) => {
         btn.addEventListener('click', (ev) => {
             ev.preventDefault();
             const tab = btn.getAttribute('data-acp-tab');
-            if (!['usage', 'details', 'settings'].includes(tab)) return;
+            if (!['usage', 'details', 'settings', 'prompts', 'diagnostics'].includes(tab)) return;
             state.consoleTab = tab;
             writeStoredPref(CONSOLE_TAB_STORAGE_KEY, tab);
             renderConsoleModal({ force: true });
             if ((tab === 'usage' || tab === 'details') && !state.usageDashboard && !state.usageLoading) {
                 void refreshUsageDashboard({ silent: true });
+            } else if (tab === 'prompts' && !state.promptLayers && !state.promptLayersLoading) {
+                void refreshPromptLayers({ silent: true });
+            } else if (tab === 'diagnostics') {
+                void refreshDiagnostics({ silent: true });
+            }
+        });
+    });
+
+    container.querySelectorAll('[data-acp-policy]').forEach((btn) => {
+        btn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            const val = btn.getAttribute('data-acp-policy');
+            if (!['incremental', 'auto_clean', 'stateless'].includes(val)) return;
+            const s = getExtSettings();
+            s.sessionPolicy = val;
+            saveExtSettings();
+            renderAllPanels({ forceConsole: true });
+        });
+    });
+
+    const showStatusBarCheck = container.querySelector('[data-acp-check="show-statusbar"]');
+    if (showStatusBarCheck) {
+        showStatusBarCheck.addEventListener('change', () => {
+            const s = getExtSettings();
+            s.showStatusBar = Boolean(showStatusBarCheck.checked);
+            saveExtSettings();
+            renderAllPanels({ forceConsole: true });
+        });
+    }
+
+    const ctxTokensInput = container.querySelector('[data-acp-input="rollover-ctx-tokens"]');
+    if (ctxTokensInput) {
+        ctxTokensInput.addEventListener('change', () => {
+            const s = getExtSettings();
+            const parsed = Math.round(Number(ctxTokensInput.value));
+            s.rolloverContextTokens = Number.isFinite(parsed) ? Math.max(0, Math.min(1_000_000, parsed)) : 0;
+            saveExtSettings();
+            renderAllPanels({ forceConsole: true });
+        });
+    }
+
+    // 底部状态栏模型与思考强度直切
+    const sbarModel = container.querySelector('[data-acp-sbar-model]');
+    if (sbarModel) {
+        sbarModel.addEventListener('change', () => {
+            const modelSelect = document.getElementById('model_custom_select');
+            if (modelSelect) {
+                modelSelect.value = sbarModel.value;
+                modelSelect.dispatchEvent(new Event('change', { bubbles: true }));
+                notify('info', `已切换 ACP 模型为 ${sbarModel.value}`);
+            }
+        });
+    }
+    const sbarEffort = container.querySelector('[data-acp-sbar-effort]');
+    if (sbarEffort) {
+        sbarEffort.addEventListener('change', () => {
+            const s = getExtSettings();
+            s.defaultReasoningEffort = String(sbarEffort.value || '');
+            saveExtSettings();
+            notify('info', s.defaultReasoningEffort ? `思考强度已设为 ${s.defaultReasoningEffort}（建议对话初期固定以保缓存）` : '思考强度已恢复默认');
+        });
+    }
+
+    // 提示词编排 & 工具提示词库事件
+    container.querySelectorAll('[data-acp-prompt-scope]').forEach((btn) => {
+        btn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            const scope = btn.getAttribute('data-acp-prompt-scope');
+            if (!['global', 'chat'].includes(scope) || scope === state.promptScope) return;
+            if (state.promptLayersDirty && !window.confirm('当前编辑尚未保存，切换范围将丢弃未保存更改，确认切换？')) return;
+            state.promptScope = scope;
+            syncPromptDraftFromState();
+            renderConsoleModal({ force: true });
+        });
+    });
+
+    container.querySelectorAll('[data-acp-prompt-editor]').forEach((btn) => {
+        btn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            const mode = btn.getAttribute('data-acp-prompt-editor');
+            if (!['visual', 'raw'].includes(mode)) return;
+            state.promptEditorMode = mode;
+            renderConsoleModal({ force: true });
+        });
+    });
+
+    const rawLayerArea = container.querySelector('[data-acp-layer-raw]');
+    if (rawLayerArea) {
+        rawLayerArea.addEventListener('input', () => {
+            state.promptDraft = parseRawToProfile(rawLayerArea.value, state.promptDraft);
+            state.promptLayersDirty = true;
+        });
+    }
+
+    container.querySelectorAll('[data-acp-layer-field]').forEach((el) => {
+        el.addEventListener('input', () => {
+            if (!state.promptDraft) return;
+            const field = el.getAttribute('data-acp-layer-field');
+            if (field === 'agentsMd') state.promptDraft.agentsMd = el.value;
+            else if (field === 'systemPrompt') state.promptDraft.systemPrompt = el.value;
+            else if (field === 'tailContent') state.promptDraft.tailReminder.content = el.value;
+            state.promptLayersDirty = true;
+        });
+    });
+
+    container.querySelectorAll('[data-acp-tail-mode]').forEach((btn) => {
+        btn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            if (!state.promptDraft) return;
+            const m = btn.getAttribute('data-acp-tail-mode');
+            if (!['off', 'every', 'interval', 'manual'].includes(m)) return;
+            state.promptDraft.tailReminder.mode = m;
+            state.promptLayersDirty = true;
+            renderConsoleModal({ force: true });
+        });
+    });
+
+    const tailIntervalEl = container.querySelector('[data-acp-tail-interval]');
+    if (tailIntervalEl) {
+        tailIntervalEl.addEventListener('change', () => {
+            if (!state.promptDraft) return;
+            state.promptDraft.tailReminder.interval = Math.max(2, Math.min(50, Math.round(Number(tailIntervalEl.value) || 5)));
+            state.promptLayersDirty = true;
+        });
+    }
+
+    const tailFullEl = container.querySelector('[data-acp-tail-full]');
+    if (tailFullEl) {
+        tailFullEl.addEventListener('change', () => {
+            if (!state.promptDraft) return;
+            state.promptDraft.tailReminder.includeFullPreset = Boolean(tailFullEl.checked);
+            state.promptLayersDirty = true;
+        });
+    }
+
+    container.querySelectorAll('[data-acp-tool-mode]').forEach((btn) => {
+        btn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            if (!state.promptDraft) return;
+            const m = btn.getAttribute('data-acp-tool-mode');
+            if (!['md', 'skill_md', 'native_skill'].includes(m)) return;
+            state.promptDraft.toolPrompts.mode = m;
+            state.promptLayersDirty = true;
+            renderConsoleModal({ force: true });
+        });
+    });
+
+    container.querySelectorAll('[data-acp-tool-read]').forEach((btn) => {
+        btn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            if (!state.promptDraft) return;
+            const m = btn.getAttribute('data-acp-tool-read');
+            if (!['mandatory', 'on_demand'].includes(m)) return;
+            state.promptDraft.toolPrompts.readMode = m;
+            state.promptLayersDirty = true;
+            renderConsoleModal({ force: true });
+        });
+    });
+
+    const toolUploadEl = container.querySelector('[data-acp-tool-upload]');
+    if (toolUploadEl) {
+        toolUploadEl.addEventListener('change', () => {
+            const file = toolUploadEl.files?.[0];
+            if (file) importPresetJsonFileToTools(file);
+            toolUploadEl.value = '';
+        });
+    }
+
+    container.querySelectorAll('[data-acp-tool-enable]').forEach((el) => {
+        el.addEventListener('change', () => {
+            const idx = Number(el.getAttribute('data-acp-tool-enable'));
+            if (state.promptDraft?.toolPrompts?.items?.[idx]) {
+                state.promptDraft.toolPrompts.items[idx].enabled = Boolean(el.checked);
+                state.promptLayersDirty = true;
+            }
+        });
+    });
+    container.querySelectorAll('[data-acp-tool-name]').forEach((el) => {
+        el.addEventListener('input', () => {
+            const idx = Number(el.getAttribute('data-acp-tool-name'));
+            if (state.promptDraft?.toolPrompts?.items?.[idx]) {
+                state.promptDraft.toolPrompts.items[idx].name = el.value;
+                state.promptLayersDirty = true;
+            }
+        });
+    });
+    container.querySelectorAll('[data-acp-tool-desc]').forEach((el) => {
+        el.addEventListener('input', () => {
+            const idx = Number(el.getAttribute('data-acp-tool-desc'));
+            if (state.promptDraft?.toolPrompts?.items?.[idx]) {
+                state.promptDraft.toolPrompts.items[idx].description = el.value;
+                state.promptLayersDirty = true;
+            }
+        });
+    });
+    container.querySelectorAll('[data-acp-tool-content]').forEach((el) => {
+        el.addEventListener('input', () => {
+            const idx = Number(el.getAttribute('data-acp-tool-content'));
+            if (state.promptDraft?.toolPrompts?.items?.[idx]) {
+                state.promptDraft.toolPrompts.items[idx].content = el.value;
+                state.promptLayersDirty = true;
+            }
+        });
+    });
+    container.querySelectorAll('[data-acp-tool-del]').forEach((btn) => {
+        btn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            const idx = Number(btn.getAttribute('data-acp-tool-del'));
+            if (state.promptDraft?.toolPrompts?.items?.[idx]) {
+                state.promptDraft.toolPrompts.items.splice(idx, 1);
+                state.promptLayersDirty = true;
+                renderConsoleModal({ force: true });
             }
         });
     });
@@ -1476,7 +2419,10 @@ const renderAllPanels = ({ forceConsole = false } = {}) => {
         wandBtn.style.display = isCurrentlyUsingAcp() ? '' : 'none';
     }
 
-    // 4. 若控制台弹窗已打开，同步刷新
+    // 4. 底部 ACP 状态栏胶囊
+    renderStatusBar();
+
+    // 5. 若控制台弹窗已打开，同步刷新
     if (state.consoleOpen) {
         renderConsoleModal({ force: forceConsole });
     }
@@ -1536,12 +2482,23 @@ const mountUi = () => {
         extMenu.appendChild(item);
     }
 
-    // 4. ESC 优先关闭顶层前情总结弹窗，再关闭控制台弹窗
+    // 3.5 挂载底部 ACP 状态栏胶囊（位于 #form_sheld 上方）
+    const formSheld = document.getElementById('form_sheld');
+    if (formSheld && !document.getElementById('st_acp_status_bar')) {
+        const barHost = document.createElement('div');
+        barHost.id = 'st_acp_status_bar';
+        barHost.className = 'st-acp-sbar-host';
+        formSheld.parentNode?.insertBefore(barHost, formSheld);
+    }
+
+    // 4. ESC 优先关闭顶层弹窗，再关闭控制台弹窗
     if (!document.body.dataset.stAcpEscBound) {
         document.body.dataset.stAcpEscBound = '1';
         document.addEventListener('keydown', (ev) => {
             if (ev.key !== 'Escape') return;
-            if (document.getElementById('st_acp_rollover_modal')) {
+            if (document.getElementById('st_acp_inspector_modal')) {
+                closeInspectorModal();
+            } else if (document.getElementById('st_acp_rollover_modal')) {
                 closeRolloverModal();
             } else if (state.consoleOpen) {
                 closeConsoleModal();
@@ -1586,10 +2543,17 @@ const mountUi = () => {
             eventSource.on(eventTypes.CHAT_CHANGED, () => {
                 state.lastSessionId = '';
                 state.lastSessionReused = false;
+                state.lastTurnAt = 0;
+                state.needsSessionRefresh = false;
                 state.lastUsage = null;
                 state.lastContextUsage = null;
                 state.lastChunkCount = 0;
+                state.promptLayersDirty = false;
                 renderAllPanels();
+                if (isCurrentlyUsingAcp()) {
+                    void refreshSessionInfo();
+                    void refreshPromptLayers({ silent: true });
+                }
             });
         }
         if (eventTypes.GENERATION_STARTED) {
@@ -1603,9 +2567,18 @@ const mountUi = () => {
     }
 
     renderAllPanels();
-    // 仅当当前已选中 Antigravity ACP 时，启动时做一次不含额度的轻量状态探测
+    // 仅当当前已选中 Antigravity ACP 时，启动时做一次轻量状态探测与编排加载
     if (isCurrentlyUsingAcp()) {
-        refreshStatus({ includeQuota: false, refresh: false, silent: true });
+        void refreshStatus({ includeQuota: true, refresh: false, silent: true });
+        void refreshModelsList();
+        void refreshSessionInfo();
+        void refreshPromptLayers({ silent: true });
+    }
+    // 每 30 秒轻量刷新底部状态栏的「距上轮耗时」
+    if (!window.__ST_ACP_ELAPSED_TIMER__) {
+        window.__ST_ACP_ELAPSED_TIMER__ = setInterval(() => {
+            if (state.lastTurnAt && isCurrentlyUsingAcp()) renderStatusBar();
+        }, 30_000);
     }
 };
 

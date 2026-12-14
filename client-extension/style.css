@@ -833,9 +833,9 @@
     }
 
     .st-acp-tab-btn {
-        flex: 1 1 0;
+        flex: 0 0 auto;
         justify-content: center;
-        padding: 8px 6px;
+        padding: 8px 10px;
         font-size: 0.84em;
         gap: 4px;
     }
@@ -936,5 +936,159 @@
 @media screen and (max-width: 340px) {
     .st-acp-kpi-grid {
         grid-template-columns: 1fr;
+    }
+}
+
+/* Tool prompt library cards & mini inspector button */
+.st-acp-mini-btn {
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    background: rgba(56, 189, 248, 0.12);
+    color: #38bdf8;
+    border-radius: 6px;
+    padding: 3px 7px;
+    font-size: 0.85em;
+    cursor: pointer;
+    line-height: 1.2;
+}
+
+.st-acp-mini-btn:hover {
+    background: rgba(56, 189, 248, 0.24);
+}
+
+.st-acp-tool-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.st-acp-tool-item {
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 8px;
+    padding: 8px 10px;
+    background: rgba(0, 0, 0, 0.22);
+}
+
+/* Bottom ACP status bar capsule (SillyTavern chat bar companion) */
+.st-acp-sbar-host {
+    width: 100%;
+    padding: 2px 6px 4px;
+    box-sizing: border-box;
+}
+
+.st-acp-sbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    border-radius: 10px;
+    border: 1px solid rgba(56, 189, 248, 0.26);
+    background: var(--SmartThemeBlurTintColor, rgba(15, 23, 42, 0.78));
+    font-size: 0.78em;
+    line-height: 1.25;
+}
+
+.st-acp-sbar.is-collapsed {
+    display: inline-flex;
+    padding: 3px 6px;
+}
+
+.st-acp-sbar-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+}
+
+.st-acp-sbar-dot {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: #fbbf24;
+}
+
+.st-acp-sbar-dot.is-ok { background: #34d399; }
+.st-acp-sbar-dot.is-err { background: #f87171; }
+.st-acp-sbar-dot.is-warn { background: #fbbf24; }
+
+.st-acp-sbar-select {
+    max-width: 190px;
+    height: 24px;
+    padding: 0 6px;
+    margin: 0;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(0, 0, 0, 0.32);
+    color: inherit;
+    font-size: 0.94em;
+}
+
+.st-acp-sbar-select.is-effort {
+    max-width: 92px;
+}
+
+.st-acp-sbar-metric {
+    opacity: 0.88;
+    white-space: nowrap;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.st-acp-sbar-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: auto;
+}
+
+.st-acp-sbar-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.06);
+    color: inherit;
+    font-size: 0.94em;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.st-acp-sbar-pill:hover {
+    background: rgba(56, 189, 248, 0.18);
+    border-color: rgba(56, 189, 248, 0.45);
+}
+
+.st-acp-sbar-pill.is-active {
+    background: rgba(56, 189, 248, 0.22);
+    border-color: rgba(56, 189, 248, 0.6);
+    color: #38bdf8;
+}
+
+.st-acp-sbar-pill.is-warn {
+    background: rgba(245, 158, 11, 0.2);
+    border-color: rgba(245, 158, 11, 0.55);
+    color: #fbbf24;
+}
+
+@media screen and (max-width: 768px) {
+    .st-acp-sbar {
+        gap: 4px;
+        padding: 4px 6px;
+        font-size: 0.74em;
+    }
+
+    .st-acp-sbar-select {
+        max-width: 130px;
+        height: 22px;
+    }
+
+    .st-acp-sbar-select.is-effort {
+        max-width: 76px;
+    }
+
+    .st-acp-sbar-pill {
+        padding: 2px 6px;
     }
 }

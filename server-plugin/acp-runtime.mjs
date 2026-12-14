@@ -23,6 +23,10 @@ import {
     resolveAcpModelAndThought,
     resolveTurnUsage
 } from './acp-message-adapter.mjs';
+import {
+    AcpPromptLayersStore,
+    PROMPT_LAYERS_FILE_NAME
+} from './acp-prompt-layers.mjs';
 
 const PROTOCOL_VERSION = 1;
 const CLIENT_INFO = { name: 'st-acp-client', version: '1.0.0' };
@@ -248,6 +252,12 @@ export class AcpRuntimeBridge {
 
         this.sessions = new Map();
         this.sessionsFilePath = path.join(this.dataDir, ACP_SESSIONS_FILE_NAME);
+        this.promptLayersStore = new AcpPromptLayersStore(path.join(this.dataDir, PROMPT_LAYERS_FILE_NAME));
+        this.appliedSystemPromptByChat = new Map();
+        this.lastContextUsageByChat = new Map();
+        this.diagnosticLogs = [];
+        this.promptSnapshots = new Map();
+        this._allowedReadDirs = [];
         this._persistedSessionsLoaded = false;
         this._persistChain = Promise.resolve();
         this.activeTurnsBySession = new Map();
@@ -277,23 +287,59 @@ export class AcpRuntimeBridge {
             'utf8'
         );
 
-        // 层 1 PreToolUse 硬拦截护栏（零外部依赖，物理拒绝所有本地文件/终端/外部工具调用）
+        // 层 1 PreToolUse 硬拦截护栏（零外部依赖，物理拒绝所有本地文件/终端/外部工具调用；
+        // 仅在主动启用工具提示词库时，对白名单只读目录 .agents/st-prompts 与 .agents/skills 放行只读 read_file）
         const dotAgentsDir = path.join(this.workspaceDir, '.agents');
         const denyToolsPath = path.join(dotAgentsDir, 'deny-tools.mjs');
         const hooksPath = path.join(dotAgentsDir, 'hooks.json');
+        const whitelistPath = path.join(dotAgentsDir, 'read-whitelist.json');
         const denyToolsSource = [
             '#!/usr/bin/env node',
-            `const OUT = ${JSON.stringify(JSON.stringify({ decision: 'deny', reason: NARRATIVE_TOOL_DENY_REASON }))};`,
+            'import fs from "node:fs";',
+            'import path from "node:path";',
+            `const WHITELIST_FILE = ${JSON.stringify(path.resolve(whitelistPath))};`,
+            `const DENY_OUT = ${JSON.stringify(JSON.stringify({ decision: 'deny', reason: NARRATIVE_TOOL_DENY_REASON }))};`,
+            'const ALLOW_OUT = JSON.stringify({ decision: "allow" });',
+            'const READ_TOOL_RE = /^(?:read_file|view_file|read|readfile|file_read|get_file_content)$/i;',
             'let settled = false;',
+            'let rawInput = "";',
+            'const isPathAllowed = (targetPath, allowedDirs) => {',
+            '    if (!targetPath || !Array.isArray(allowedDirs) || !allowedDirs.length) return false;',
+            '    const resolved = path.resolve(String(targetPath));',
+            '    for (const dir of allowedDirs) {',
+            '        const root = path.resolve(String(dir || ""));',
+            '        if (!root) continue;',
+            '        const rel = path.relative(root, resolved);',
+            '        if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) return true;',
+            '    }',
+            '    return false;',
+            '};',
+            'const decide = () => {',
+            '    try {',
+            '        if (!fs.existsSync(WHITELIST_FILE)) return DENY_OUT;',
+            '        const wl = JSON.parse(fs.readFileSync(WHITELIST_FILE, "utf8"));',
+            '        const allowedDirs = Array.isArray(wl?.allowedReadDirs) ? wl.allowedReadDirs : [];',
+            '        if (!allowedDirs.length) return DENY_OUT;',
+            '        const payload = rawInput.trim() ? JSON.parse(rawInput) : null;',
+            '        const toolName = String(payload?.tool_name || payload?.toolName || payload?.name || "").trim();',
+            '        if (!READ_TOOL_RE.test(toolName)) return DENY_OUT;',
+            '        const inp = payload?.tool_input || payload?.input || payload?.arguments || {};',
+            '        const candidate = inp?.path || inp?.file_path || inp?.filePath || inp?.AbsolutePath || inp?.target_file || "";',
+            '        return isPathAllowed(candidate, allowedDirs) ? ALLOW_OUT : DENY_OUT;',
+            '    } catch {',
+            '        return DENY_OUT;',
+            '    }',
+            '};',
             'const emit = () => {',
             '    if (settled) return;',
             '    settled = true;',
             '    clearTimeout(timer);',
-            '    try { process.stdout.write(OUT + "\\n"); } catch {}',
+            '    try { process.stdout.write(decide() + "\\n"); } catch {}',
             '};',
-            'const timer = setTimeout(emit, 150);',
+            'const timer = setTimeout(emit, 180);',
             'try {',
-            '    process.stdin.resume();',
+            '    process.stdin.setEncoding("utf8");',
+            '    process.stdin.on("data", (chunk) => { if (rawInput.length < 65536) rawInput += chunk; });',
             '    process.stdin.once("end", emit);',
             '    process.stdin.once("close", emit);',
             '    process.stdin.once("error", emit);',
@@ -303,6 +349,9 @@ export class AcpRuntimeBridge {
             ''
         ].join('\n');
         await fs.writeFile(denyToolsPath, denyToolsSource, 'utf8');
+        if (!fsSync.existsSync(whitelistPath)) {
+            await fs.writeFile(whitelistPath, JSON.stringify({ allowedReadDirs: [] }) + '\n', 'utf8');
+        }
 
         let existingHooks = {};
         try {
@@ -1253,12 +1302,116 @@ export class AcpRuntimeBridge {
         };
     }
 
+    recordDiagnostic(level, category, summary, meta = {}) {
+        const entry = {
+            ts: Date.now(),
+            level: ['info', 'warn', 'error'].includes(level) ? level : 'info',
+            category: String(category || 'general').slice(0, 32),
+            summary: sanitizeLogText(summary, 240),
+            meta: meta && typeof meta === 'object' ? meta : {}
+        };
+        this.diagnosticLogs.push(entry);
+        if (this.diagnosticLogs.length > 200) {
+            this.diagnosticLogs.splice(0, this.diagnosticLogs.length - 200);
+        }
+        return entry;
+    }
+
+    getDiagnostics(limit = 100) {
+        const safeLimit = Math.max(1, Math.min(200, Math.floor(Number(limit) || 100)));
+        return this.diagnosticLogs.slice(-safeLimit).reverse();
+    }
+
+    clearDiagnostics() {
+        this.diagnosticLogs = [];
+    }
+
+    _storePromptSnapshot(snapshot) {
+        if (!snapshot?.turnId) return;
+        this.promptSnapshots.set(snapshot.turnId, snapshot);
+        while (this.promptSnapshots.size > 30) {
+            const oldestKey = this.promptSnapshots.keys().next().value;
+            if (!oldestKey) break;
+            this.promptSnapshots.delete(oldestKey);
+        }
+    }
+
+    getPromptSnapshot(turnId = '') {
+        if (turnId) {
+            return this.promptSnapshots.get(String(turnId)) || null;
+        }
+        const all = [...this.promptSnapshots.values()];
+        return all.length ? all[all.length - 1] : null;
+    }
+
+    listPromptSnapshots(limit = 20) {
+        const safeLimit = Math.max(1, Math.min(30, Math.floor(Number(limit) || 20)));
+        return [...this.promptSnapshots.values()]
+            .slice(-safeLimit)
+            .reverse()
+            .map(s => ({
+                turnId: s.turnId,
+                ts: s.ts,
+                conversationKey: s.conversationKey,
+                modelId: s.modelId,
+                mode: s.mode,
+                reuseReason: s.reuseReason,
+                rawInputBytes: s.rawInputBytes,
+                sentBytes: s.sentBytes,
+                savedPct: s.savedPct,
+                chunkCount: s.chunkCount,
+                tailReminderTriggered: s.tailReminderTriggered
+            }));
+    }
+
+    getSessionInfo(conversationKey = '') {
+        this._loadPersistedSessionsSync();
+        const key = String(conversationKey || '').trim().slice(0, 160);
+        const entry = key ? this.sessions.get(key) : null;
+        const layerState = this.promptLayersStore.getState(key);
+        const appliedSys = key ? this.appliedSystemPromptByChat.get(key) : undefined;
+        const desiredSys = String(layerState.effective?.systemPrompt || '').trim();
+        const needsSessionRefresh = Boolean(
+            entry?.sessionId
+            && appliedSys !== undefined
+            && appliedSys !== desiredSys
+        );
+        return {
+            chatKey: key,
+            hasSession: Boolean(entry?.sessionId),
+            sessionId: entry?.sessionId || '',
+            modelId: entry?.modelId || this.cachedCurrentModelId || '',
+            thoughtLevel: entry?.thoughtLevel || '',
+            lastTurnAt: Number(entry?.updatedAt) || 0,
+            lastContextUsed: Number(entry?.lastContextUsed) || 0,
+            lastContextUsage: (key && this.lastContextUsageByChat.get(key)) || null,
+            needsSessionRefresh,
+            nextTailPending: Boolean(layerState.nextTailPending),
+            chatLayerMode: layerState.chatMode
+        };
+    }
+
+    async _syncReadWhitelist(allowedReadDirs = []) {
+        const dirs = Array.isArray(allowedReadDirs) ? allowedReadDirs.map(d => path.resolve(String(d))) : [];
+        this._allowedReadDirs = dirs;
+        const whitelistPath = path.join(this.workspaceDir, '.agents', 'read-whitelist.json');
+        try {
+            await fs.mkdir(path.dirname(whitelistPath), { recursive: true });
+            await fs.writeFile(whitelistPath, JSON.stringify({ allowedReadDirs: dirs }) + '\n', 'utf8');
+        } catch {
+            // ignore
+        }
+    }
+
     async resetSession(conversationKey = '') {
         this._loadPersistedSessionsSync();
         const key = String(conversationKey || '').trim();
         let closed = 0;
         if (key) {
             const entry = this.sessions.get(key);
+            this.appliedSystemPromptByChat.delete(key);
+            this.lastContextUsageByChat.delete(key);
+            this.promptLayersStore.resetTailTurnCounter(key);
             if (entry) {
                 this.sessions.delete(key);
                 if (!entry.needsResume) {
@@ -1267,6 +1420,8 @@ export class AcpRuntimeBridge {
                 closed = 1;
             }
         } else {
+            this.appliedSystemPromptByChat.clear();
+            this.lastContextUsageByChat.clear();
             for (const [k, entry] of this.sessions.entries()) {
                 if (entry.busy) continue;
                 this.sessions.delete(k);
@@ -1372,9 +1527,12 @@ export class AcpRuntimeBridge {
         reasoningEffort = '',
         assistantName = '',
         resetSession = false,
+        sessionPolicy = 'incremental',
         deduplicateTrailingNotes = false,
         trailingDedupMode = '',
         trailingRefreshInterval = 0,
+        forceRefreshTrailing = false,
+        expandedToolItems = null,
         timeoutMs = DEFAULT_CHAT_IDLE_TIMEOUT_MS,
         signal = null,
         onEvent = null
@@ -1409,13 +1567,30 @@ export class AcpRuntimeBridge {
                 throw Object.assign(new Error('当前对话已有正在生成的 ACP 请求，请等待完成或先点击停止生成'), { statusCode: 409 });
             }
 
+            // 同步三层提示词（AGENTS.md / systemPrompt / 尾部提醒）与只读工具提示词库
+            const isAuxKey = key.startsWith('aux::');
+            const layerSync = !isAuxKey
+                ? await this.promptLayersStore.syncWorkspace(this.workspaceDir, key, { expandedToolItems })
+                : { changed: false, toolGuardrailMode: 'none', hasTools: false, systemPromptAppend: '', allowedReadDirs: [] };
+            await this._syncReadWhitelist(layerSync.allowedReadDirs);
+            const effectiveLayerProfile = !isAuxKey ? this.promptLayersStore.getEffectiveProfile(key) : null;
+            const desiredCustomSysPrompt = String(effectiveLayerProfile?.systemPrompt || '').trim();
+
+            const willLikelyBeFresh = Boolean(resetSession || sessionPolicy === 'stateless' || !existing?.sessionId);
+            const tailReminder = !isAuxKey
+                ? this.promptLayersStore.consumeTailReminderForTurn(key, { isFreshSession: willLikelyBeFresh })
+                : { triggered: false, reason: '', content: '', includeFullPreset: false };
+
             const plan = planAcpTurn({
                 messages,
                 previousSession: existing,
                 resetSession: Boolean(resetSession),
+                sessionPolicy,
                 deduplicateTrailingNotes: Boolean(deduplicateTrailingNotes),
                 trailingDedupMode,
-                trailingRefreshInterval
+                trailingRefreshInterval,
+                tailReminderContent: tailReminder.content,
+                forceRefreshTrailing: Boolean(forceRefreshTrailing || tailReminder.includeFullPreset)
             });
 
             const executeWithPlan = async (currentPlan) => {
@@ -1511,16 +1686,47 @@ export class AcpRuntimeBridge {
                             await this._closeSessionQuietly(existing.sessionId);
                         }
                     }
-                    const created = await this._createConfiguredSession({
-                        systemPrompt: currentPlan.sessionSystemPrompt !== undefined
+                    const sessionSysPrompt = layerSync.systemPromptAppend
+                        || (currentPlan.sessionSystemPrompt !== undefined
                             ? currentPlan.sessionSystemPrompt
-                            : currentPlan.systemPrompt,
+                            : currentPlan.systemPrompt);
+                    const created = await this._createConfiguredSession({
+                        systemPrompt: sessionSysPrompt,
                         model,
                         reasoningEffort
                     });
                     sessionId = created.sessionId;
                     activeModelId = created.modelId;
                     activeThoughtLevel = created.thoughtLevel;
+                    if (!isAuxKey) {
+                        this.appliedSystemPromptByChat.set(key, desiredCustomSysPrompt);
+                    }
+                } else if (!isAuxKey && !this.appliedSystemPromptByChat.has(key)) {
+                    this.appliedSystemPromptByChat.set(key, desiredCustomSysPrompt);
+                }
+
+                if (!isAuxKey) {
+                    this._storePromptSnapshot({
+                        turnId,
+                        ts: Date.now(),
+                        conversationKey: key,
+                        modelId: activeModelId || model || '',
+                        mode: sessionReused ? (sessionResumed ? 'resumed' : 'reused') : 'fresh',
+                        reuseReason: currentPlan.reuseReason || '',
+                        rawInputBytes: Number(currentPlan.diffStats?.rawInputBytes) || 0,
+                        sentBytes: Number(currentPlan.diffStats?.sentBytes) || 0,
+                        savedPct: Number(currentPlan.diffStats?.savedPct) || 0,
+                        chunkCount,
+                        tailReminderTriggered: Boolean(tailReminder.triggered),
+                        promptText: primaryPromptText.slice(0, 60_000)
+                    });
+                    this.recordDiagnostic('info', 'turn', `发起生成 mode=${sessionReused ? (sessionResumed ? 'resumed' : 'reused') : 'fresh'} reason=${currentPlan.reuseReason || '-'}`, {
+                        model: activeModelId || model || '',
+                        savedPct: Number(currentPlan.diffStats?.savedPct) || 0,
+                        sentBytes: Number(currentPlan.diffStats?.sentBytes) || 0,
+                        chunkCount,
+                        tailReminder: Boolean(tailReminder.triggered)
+                    });
                 }
 
                 const previousContextUsed = sessionReused ? (Number(existing?.lastContextUsed) || 0) : 0;
@@ -1812,6 +2018,9 @@ export class AcpRuntimeBridge {
                         sessionEntry.lastContextUsed = Number(lastContextUsage?.used)
                             || ((Number(usage?.prompt_tokens || 0) + Number(usage?.completion_tokens || 0)))
                             || previousContextUsed;
+                        if (lastContextUsage && lastContextUsage.size > 0) {
+                            this.lastContextUsageByChat.set(key, lastContextUsage);
+                        }
                         sessionEntry.updatedAt = Date.now();
                         sessionEntry.busy = false;
                         sessionEntry.needsResume = false;
@@ -1824,6 +2033,8 @@ export class AcpRuntimeBridge {
                         sessionReused,
                         sessionResumed,
                         reuseReason: currentPlan.reuseReason || '',
+                        diffStats: currentPlan.diffStats || null,
+                        tailReminderTriggered: Boolean(tailReminder.triggered),
                         modelId: activeModelId,
                         chunkCount,
                         contextUsage: lastContextUsage,

@@ -100,6 +100,8 @@ export const stripRolloverThinkingArtifacts = (rawText = '') => {
 export const collectRolloverPlan = (chat = [], {
     keepFloors = 4,
     triggerInterval = 30,
+    contextUsed = 0,
+    contextTriggerTokens = 0,
     excludeLastUserMessage = true,
     includeManual = false
 } = {}) => {
@@ -122,17 +124,22 @@ export const collectRolloverPlan = (chat = [], {
     const priorVisibleCount = candidatePool.length;
     const safeKeep = Math.max(0, Math.min(20, Math.floor(Number(keepFloors) || 0)));
     const safeTrigger = Math.max(0, Math.floor(Number(triggerInterval) || 0));
+    const safeCtxUsed = Math.max(0, Math.floor(Number(contextUsed) || 0));
+    const safeCtxTrigger = Math.max(0, Math.floor(Number(contextTriggerTokens) || 0));
     const keepCount = Math.min(safeKeep, priorVisibleCount);
     const summarizeIndices = keepCount > 0 ? candidatePool.slice(0, -keepCount) : candidatePool.slice();
     const retainedIndices = keepCount > 0 ? candidatePool.slice(-keepCount) : [];
 
     const hasUserTurn = summarizeIndices.some(idx => Boolean(list[idx]?.is_user));
+    const floorTriggered = safeTrigger > 0 && priorVisibleCount >= safeTrigger;
+    const contextTriggered = safeCtxTrigger > 0 && safeCtxUsed >= safeCtxTrigger;
     const thresholdReached = includeManual
         ? summarizeIndices.length > 0
-        : (safeTrigger > 0 && priorVisibleCount >= safeTrigger && summarizeIndices.length > 0 && hasUserTurn);
+        : ((floorTriggered || contextTriggered) && summarizeIndices.length > 0 && hasUserTurn);
 
     return {
         shouldRollover: Boolean(thresholdReached),
+        triggerReason: includeManual ? 'manual' : (contextTriggered ? 'context_tokens' : (floorTriggered ? 'floor_interval' : '')),
         priorVisibleCount,
         visibleCount: visibleIndices.length,
         summarizeIndices,
@@ -418,11 +425,12 @@ export const createStAcpFetchInterceptor = ({
     originalFetch,
     pluginBase = ACP_PLUGIN_BASE,
     getHeaders = () => ({ 'Content-Type': 'application/json' }),
-    getSettings = () => ({ allowQuietTasks: false, defaultReasoningEffort: '', deduplicateTrailingNotes: false, trailingDedupMode: 'off', trailingRefreshInterval: 0 }),
+    getSettings = () => ({ allowQuietTasks: false, defaultReasoningEffort: '', sessionPolicy: 'incremental', deduplicateTrailingNotes: false, trailingDedupMode: 'off', trailingRefreshInterval: 0 }),
     getConversationKey = () => 'default',
     getChatLabel = () => '',
     getAssistantName = () => '',
     getRolloverSummary = () => '',
+    getExpandedToolItems = () => null,
     onSessionEvent = null,
     onUsageEvent = null,
     onContextUsage = null,
@@ -565,9 +573,11 @@ export const createStAcpFetchInterceptor = ({
                     assistantName,
                     chatLabel,
                     resetSession: Boolean(isQuiet || isTest),
+                    sessionPolicy: String(settings.sessionPolicy || 'incremental'),
                     deduplicateTrailingNotes: Boolean(settings.deduplicateTrailingNotes),
                     trailingDedupMode: String(settings.trailingDedupMode || ''),
                     trailingRefreshInterval: Number(settings.trailingRefreshInterval) || 0,
+                    expandedToolItems: (!isQuiet && !isTest) ? (getExpandedToolItems?.() || null) : null,
                     stream
                 }),
                 signal: init?.signal

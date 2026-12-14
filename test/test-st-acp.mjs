@@ -1585,6 +1585,164 @@ rl.on('line', (line) => {
         });
         assert.equal(turnNewPreset.mode, 'fresh', '大幅切换预设时应安全重建 fresh 会话');
         assert.equal(turnNewPreset.reuseReason, 'system_changed');
+
+        // 8) 会话保鲜策略 stateless 每轮重建 & 长会话上下文 Token 阈值触发
+        const statelessPlan = planAcpTurn({
+            messages: [
+                { role: 'system', content: baseSys },
+                { role: 'user', content: '走进小镇' },
+                { role: 'assistant', content: rawAssistantReply },
+                { role: 'user', content: '继续' }
+            ],
+            previousSession: sess1,
+            sessionPolicy: 'stateless'
+        });
+        assert.equal(statelessPlan.mode, 'fresh');
+        assert.equal(statelessPlan.reuseReason, 'policy_stateless');
+
+        const ctxTriggerPlan = collectRolloverPlan([
+            { is_user: true, is_system: false, mes: 'u1' },
+            { is_user: false, is_system: false, mes: 'a1' },
+            { is_user: true, is_system: false, mes: 'u2' }
+        ], { keepFloors: 1, triggerInterval: 50, contextUsed: 320000, contextTriggerTokens: 300000 });
+        assert.equal(ctxTriggerPlan.shouldRollover, true, '上下文达到 Token 阈值时即使楼层未满也应触发自动总结');
+        assert.equal(ctxTriggerPlan.triggerReason, 'context_tokens');
+    });
+
+    await checkAsync('三层提示词编排、工具提示词库/原生 Skill、白名单 read_file、提示词查看器与诊断日志端到端验证', async () => {
+        const chatKey = 'char::501::layers-e2e';
+
+        // 1) 保存全局三层提示词与标准 .md 工具提示词库
+        const saveGlobalRes = await (await fetch(`${baseUrl}/api/plugins/antigravity-acp/prompt-layers/global`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                profile: {
+                    agentsMd: '全局铁律：保持沉浸式第三人称叙事。',
+                    systemPrompt: '系统文风：细腻克制。',
+                    tailReminder: {
+                        mode: 'manual',
+                        interval: 5,
+                        content: '本轮请重点描写环境光影。',
+                        includeFullPreset: false
+                    },
+                    toolPrompts: {
+                        mode: 'md',
+                        readMode: 'mandatory',
+                        items: [
+                            { id: 'world-rules', name: '世界规则', description: '魔法体系设定', content: '魔法需要消耗魔力值。', enabled: true }
+                        ]
+                    }
+                }
+            })
+        })).json();
+        assert.equal(saveGlobalRes.ok, true);
+
+        // 2) 预约当前对话下轮尾部提醒
+        const tailNextRes = await (await fetch(`${baseUrl}/api/plugins/antigravity-acp/prompt-layers/tail-next`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chatKey, pending: true })
+        })).json();
+        assert.equal(tailNextRes.nextTailPending, true);
+
+        // 3) 发起一轮 /chat，验证尾部提醒注入、AGENTS.md & .agents/st-prompts 落盘、提示词查看器与诊断日志
+        const turnId = 'turn-layers-e2e-1';
+        const chatRes = await (await fetch(`${baseUrl}/api/plugins/antigravity-acp/chat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                turnId,
+                conversationKey: chatKey,
+                model: 'gemini-4-neon-high',
+                stream: false,
+                messages: [
+                    { role: 'system', content: '前置设定' },
+                    { role: 'user', content: '走进遗迹' }
+                ]
+            })
+        })).json();
+        assert.equal(chatRes.ok, true);
+        assert.equal(chatRes.tailReminderTriggered, true, '预约的下轮尾部提醒应在本轮触发');
+
+        // 4) 验证提示词查看器可查到实发内容与尾部提醒块
+        const inspectRes = await (await fetch(`${baseUrl}/api/plugins/antigravity-acp/prompt-inspector?turnId=${encodeURIComponent(turnId)}`)).json();
+        assert.equal(inspectRes.ok, true);
+        assert.ok(inspectRes.snapshot && inspectRes.snapshot.promptText.includes('[Tail Reminder]'));
+        assert.ok(inspectRes.snapshot.promptText.includes('本轮请重点描写环境光影'));
+
+        // 5) 验证下轮预约已自动复位，且诊断日志包含本轮记录
+        const layerStateAfter = await (await fetch(`${baseUrl}/api/plugins/antigravity-acp/prompt-layers?chatKey=${encodeURIComponent(chatKey)}`)).json();
+        assert.equal(layerStateAfter.nextTailPending, false, '消费后下轮预约应自动复位');
+
+        const diagRes = await (await fetch(`${baseUrl}/api/plugins/antigravity-acp/diagnostics?limit=20`)).json();
+        assert.equal(diagRes.ok, true);
+        assert.ok(Array.isArray(diagRes.logs) && diagRes.logs.length > 0);
+
+        // 6) 验证 PreToolUse 白名单物理放行：白名单目录内 read_file 放行，越界路径与 write/bash 工具一律拒绝
+        const wsDir = path.join(tmpDir, 'acp-data', 'users', 'default-user', 'acp-workspace');
+        const denyScript = path.join(wsDir, '.agents', 'deny-tools.mjs');
+        const allowedRuleFile = path.join(wsDir, '.agents', 'st-prompts', 'world-rules.md');
+        assert.ok(await fs.stat(allowedRuleFile).then(() => true, () => false), '工具提示词库规则文件应已同步落盘');
+
+        const { spawnSync } = await import('node:child_process');
+        const allowRun = spawnSync(process.execPath, [denyScript], {
+            input: JSON.stringify({ tool_name: 'read_file', tool_input: { path: allowedRuleFile } }),
+            encoding: 'utf8'
+        });
+        assert.equal(JSON.parse(allowRun.stdout.trim()).decision, 'allow', '白名单内只读文件 read_file 应放行');
+
+        const denyEscapeRun = spawnSync(process.execPath, [denyScript], {
+            input: JSON.stringify({ tool_name: 'read_file', tool_input: { path: path.join(wsDir, '..', 'acp-sessions.json') } }),
+            encoding: 'utf8'
+        });
+        assert.equal(JSON.parse(denyEscapeRun.stdout.trim()).decision, 'deny', '白名单外路径穿越 read_file 必须物理拒绝');
+
+        const denyWriteRun = spawnSync(process.execPath, [denyScript], {
+            input: JSON.stringify({ tool_name: 'write_file', tool_input: { path: allowedRuleFile } }),
+            encoding: 'utf8'
+        });
+        assert.equal(JSON.parse(denyWriteRun.stdout.trim()).decision, 'deny', '即便在白名单目录内，任何写入工具也必须物理拒绝');
+
+        // 7) 切为原生 Skill 模式并验证 .agents/skills/<slug>/SKILL.md 落盘
+        await fetch(`${baseUrl}/api/plugins/antigravity-acp/prompt-layers/chat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                chatKey,
+                mode: 'custom',
+                profile: {
+                    agentsMd: '单对话铁律',
+                    systemPrompt: '单对话系统层',
+                    toolPrompts: {
+                        mode: 'native_skill',
+                        readMode: 'on_demand',
+                        items: [{ id: 'combat-skill', name: '战斗检定', description: '战斗规则', content: '使用 d20 检定。', enabled: true }]
+                    }
+                }
+            })
+        });
+        const sInfo = await (await fetch(`${baseUrl}/api/plugins/antigravity-acp/session-info?chatKey=${encodeURIComponent(chatKey)}`)).json();
+        assert.equal(sInfo.needsSessionRefresh, true, '修改当前对话 systemPrompt 后应提示需换新会话生效');
+
+        await fetch(`${baseUrl}/api/plugins/antigravity-acp/chat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                turnId: 'turn-layers-e2e-2',
+                conversationKey: chatKey,
+                model: 'gemini-4-neon-high',
+                stream: false,
+                messages: [
+                    { role: 'system', content: '前置设定' },
+                    { role: 'user', content: '走进遗迹' },
+                    { role: 'assistant', content: '你好，旅人！欢迎来到酒馆。' },
+                    { role: 'user', content: '拔剑戒备' }
+                ]
+            })
+        });
+        const nativeSkillFile = path.join(wsDir, '.agents', 'skills', 'combat-skill', 'SKILL.md');
+        assert.ok(await fs.stat(nativeSkillFile).then(() => true, () => false), '原生 Skill 模式应落盘至 .agents/skills/<slug>/SKILL.md');
     });
 } finally {
     await plugin.exit();

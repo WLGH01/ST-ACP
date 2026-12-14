@@ -236,6 +236,7 @@ export const buildAcpPromptBlocks = ({
     incrementalLeadingNotes = [],
     syncedDialogueEntries = [],
     trailingSystemNotes = [],
+    tailReminderContent = '',
     incremental = false
 }) => {
     const blocks = [];
@@ -321,6 +322,11 @@ export const buildAcpPromptBlocks = ({
 
     const trailingBlock = formatSystemNotesBlock(trailingSystemNotes, 'Post-History & Scene Instructions');
     if (trailingBlock) textSections.push(trailingBlock);
+
+    const cleanTailReminder = trimNormalized(tailReminderContent);
+    if (cleanTailReminder) {
+        textSections.push(`[Tail Reminder]\n${cleanTailReminder}`);
+    }
 
     const combinedText = textSections.join('\n\n').trim() || 'Continue.';
     return [{ type: 'text', text: combinedText }, ...blocks];
@@ -847,20 +853,34 @@ export const planAcpTurn = ({
     messages,
     previousSession = null,
     resetSession = false,
+    sessionPolicy = 'incremental',
     deduplicateTrailingNotes = false,
     trailingDedupMode = '',
-    trailingRefreshInterval = 0
+    trailingRefreshInterval = 0,
+    tailReminderContent = '',
+    forceRefreshTrailing = false
 }) => {
     const parsed = splitChatMessages(messages);
     const { leadingSystem, dialogueEntries, trailingSystemNotes, systemPrompt, systemHash } = parsed;
     const sessionSystemPrompt = buildAcpSessionFraming();
     const leadingSystemHashes = collectLeadingSystemHashes(leadingSystem);
     const rolloverMarkerDigest = extractRolloverMarkerDigest(leadingSystem);
+    const normalizedPolicy = ['incremental', 'auto_clean', 'stateless'].includes(String(sessionPolicy || ''))
+        ? String(sessionPolicy)
+        : 'incremental';
     const policy = resolveTrailingDedupPolicy({
         deduplicateTrailingNotes,
         trailingDedupMode,
         trailingRefreshInterval
     });
+
+    // 统计原始完整消息体积（用于提示词查看器展示 Diff 省流比例）
+    let rawInputBytes = Buffer.byteLength(systemPrompt || '', 'utf8');
+    for (const e of dialogueEntries) {
+        rawInputBytes += Buffer.byteLength(e.text || '', 'utf8');
+        for (const n of (e.precedingSystemNotes || [])) rawInputBytes += Buffer.byteLength(String(n || ''), 'utf8');
+    }
+    for (const t of trailingSystemNotes) rawInputBytes += Buffer.byteLength(String(t || ''), 'utf8');
 
     let reuseReason = '';
     let canReuse = false;
@@ -868,8 +888,8 @@ export const planAcpTurn = ({
     let syncedDialogueEntries = [];
     let deltaSliceStart = 0;
 
-    if (resetSession) {
-        reuseReason = 'reset_requested';
+    if (resetSession || normalizedPolicy === 'stateless') {
+        reuseReason = normalizedPolicy === 'stateless' && !resetSession ? 'policy_stateless' : 'reset_requested';
     } else if (!previousSession || !previousSession.sessionId || !(previousSession.confirmedPrefixCount > 0)) {
         reuseReason = 'no_session';
     } else {
@@ -910,7 +930,10 @@ export const planAcpTurn = ({
                 priorEntries,
                 previousSession.lastAssistantName || ''
             );
-            if (alignment.matched) {
+            // auto_clean 策略下对分歧更严格（分歧 > 1 即自动洗白重建）；常规增量允许 <= 2
+            const maxAllowedDepth = normalizedPolicy === 'auto_clean' ? 1 : LIGHT_DIVERGENCE_MAX_DEPTH;
+            const alignmentAllowed = alignment.matched && alignment.divergenceDepth <= maxAllowedDepth;
+            if (alignmentAllowed) {
                 canReuse = true;
                 incrementalLeadingNotes = sysCompat.deltaNotes;
                 syncedDialogueEntries = alignment.syncEntries;
@@ -920,7 +943,9 @@ export const planAcpTurn = ({
                     : alignment.reason;
                 reuseReason = sysCompat.systemChanged ? `${baseReason}+system_delta` : baseReason;
             } else if (!reuseReason) {
-                reuseReason = dialogueEntries.length <= previousSession.confirmedPrefixCount ? 'prefix_shrunk' : 'prefix_mismatch';
+                reuseReason = (normalizedPolicy === 'auto_clean' && alignment.divergenceDepth > maxAllowedDepth)
+                    ? 'auto_clean_divergence'
+                    : (dialogueEntries.length <= previousSession.confirmedPrefixCount ? 'prefix_shrunk' : 'prefix_mismatch');
             }
         } else if (!canReuse && !reuseReason) {
             reuseReason = dialogueEntries.length <= previousSession.confirmedPrefixCount ? 'prefix_shrunk' : 'prefix_mismatch';
@@ -931,7 +956,7 @@ export const planAcpTurn = ({
         const sentSystemNoteHashes = new Set(previousSession.sentSystemNoteHashes || []);
         const prevTurnsSinceRefresh = Math.max(0, Math.floor(Number(previousSession.reuseTurnsSinceTrailingRefresh) || 0));
         const nextTurns = prevTurnsSinceRefresh + 1;
-        const shouldForceRefresh = policy.mode !== 'off' && policy.refreshInterval > 0 && nextTurns >= policy.refreshInterval;
+        const shouldForceRefresh = Boolean(forceRefreshTrailing) || (policy.mode !== 'off' && policy.refreshInterval > 0 && nextTurns >= policy.refreshInterval);
         const nextReuseTurnsSinceRefresh = (policy.mode === 'off' || shouldForceRefresh) ? 0 : nextTurns;
 
         const filteredLeadingDelta = incrementalLeadingNotes.length
@@ -957,8 +982,11 @@ export const planAcpTurn = ({
             incrementalLeadingNotes: filteredLeadingDelta,
             syncedDialogueEntries,
             trailingSystemNotes: incrementalTrailingNotes,
+            tailReminderContent,
             incremental: true
         });
+        const sentBytes = Buffer.byteLength(promptBlocks?.[0]?.text || '', 'utf8');
+        const savedPct = rawInputBytes > 0 ? Math.max(0, Math.round((1 - sentBytes / rawInputBytes) * 1000) / 10) : 0;
         const mergedLeadingHashes = new Set([
             ...(previousSession.leadingSystemHashes instanceof Set
                 ? previousSession.leadingSystemHashes
@@ -980,7 +1008,8 @@ export const planAcpTurn = ({
             reuseTurnsSinceTrailingRefresh: nextReuseTurnsSinceRefresh,
             trailingRefreshed: shouldForceRefresh,
             trailingDedupMode: policy.mode,
-            inputEntryCount: dialogueEntries.length
+            inputEntryCount: dialogueEntries.length,
+            diffStats: { rawInputBytes, sentBytes, savedPct }
         };
     }
 
@@ -993,8 +1022,11 @@ export const planAcpTurn = ({
         entries: dialogueEntries,
         leadingSystem,
         trailingSystemNotes,
+        tailReminderContent,
         incremental: false
     });
+    const sentBytes = Buffer.byteLength(promptBlocks?.[0]?.text || '', 'utf8');
+    const savedPct = rawInputBytes > 0 ? Math.max(0, Math.round((1 - sentBytes / rawInputBytes) * 1000) / 10) : 0;
     return {
         mode: 'fresh',
         reuseReason,
@@ -1010,7 +1042,8 @@ export const planAcpTurn = ({
         reuseTurnsSinceTrailingRefresh: 0,
         trailingRefreshed: false,
         trailingDedupMode: policy.mode,
-        inputEntryCount: dialogueEntries.length
+        inputEntryCount: dialogueEntries.length,
+        diffStats: { rawInputBytes, sentBytes, savedPct }
     };
 };
 

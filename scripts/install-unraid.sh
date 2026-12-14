@@ -45,6 +45,7 @@ cp -f "${REPO_ROOT}/server-plugin/index.mjs" "${PLUGIN_DST}/"
 cp -f "${REPO_ROOT}/server-plugin/acp-runtime.mjs" "${PLUGIN_DST}/"
 cp -f "${REPO_ROOT}/server-plugin/acp-message-adapter.mjs" "${PLUGIN_DST}/"
 cp -f "${REPO_ROOT}/server-plugin/acp-usage-ledger.mjs" "${PLUGIN_DST}/"
+cp -f "${REPO_ROOT}/server-plugin/acp-prompt-layers.mjs" "${PLUGIN_DST}/"
 
 cp -f "${REPO_ROOT}/client-extension/manifest.json" "${EXT_DST}/"
 cp -f "${REPO_ROOT}/client-extension/index.js" "${EXT_DST}/"

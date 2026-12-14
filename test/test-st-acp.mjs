@@ -1937,6 +1937,44 @@ rl.on('line', (line) => {
         assert.ok(!wbText2.includes('第三段短规则：另一条不超过九百字'), 'balanced 模式下长世界书内的已发送短段落不应重复下发');
         assert.ok(wbText2.includes('# 组织档案: 面影馆'), '本轮新触发的动态世界书条目应完整下发');
         assert.ok(wbText2.includes('<FORMAT>请严格输出标准正文与状态栏。</FORMAT>'), 'balanced 模式下核心锚点段仍应保留');
+
+        // 7) 对齐 RP-Hub 头尾结构：首轮超大 Post-History 中的静态预设规则自动提升至 [Story Guidelines & World Settings]，仅动态变量与短执行锚点留尾
+        const stHeavyPostHistory = [
+            '# 世界观概况与社会规则\n' + '静态世界观设定正文。'.repeat(120),
+            '<status_current_variables>\n时间: 2024-07-19 00:03\n地点: 公寓\n</status_current_variables>',
+            '<Supplementary_Setting>\n补充人物设定与背景档案。\n</Supplementary_Setting>',
+            '<World_Laws>\n核心输出规范与因果衍化法则。\n</World_Laws>',
+            '<Format_Template>\n时空输出模板。\n</Format_Template>',
+            '<NSFW_Rule>\n亲密描写规范正文。\n</NSFW_Rule>',
+            '<GuanNeng_Rule>\n官能入戏规范正文。\n</GuanNeng_Rule>',
+            '<FORMAT>\n请严格遵守输出格式。\n</FORMAT>',
+            '# 终局执行命令\n开始续写。'
+        ].join('\n\n');
+        const hoistedTurn1 = planAcpTurn({
+            messages: [
+                { role: 'system', content: '<Core_Identity>\n顶层身份设定\n</Core_Identity>\n\n[Start a new Chat]' },
+                { role: 'assistant', content: '夏日的午后，微风拂过窗台。' },
+                { role: 'user', content: '开始' },
+                { role: 'system', content: stHeavyPostHistory }
+            ],
+            previousSession: null,
+            trailingDedupMode: 'balanced'
+        });
+        assert.equal(hoistedTurn1.mode, 'fresh');
+        const hText1 = hoistedTurn1.promptBlocks[0].text;
+        const idxHead = hText1.indexOf('[Story Guidelines & World Settings]');
+        const idxHistH = hText1.indexOf('[Conversation History]');
+        const idxUserH = hText1.indexOf('[Current User Message]');
+        const idxTailH = hText1.indexOf('[Post-History & Scene Instructions]');
+        assert.ok(idxHead >= 0 && idxHistH > idxHead && idxUserH > idxHistH && idxTailH > idxUserH);
+        for (const tag of ['<Supplementary_Setting>', '<World_Laws>', '<Format_Template>', '<NSFW_Rule>', '<GuanNeng_Rule>', '# 世界观概况与社会规则']) {
+            const pos = hText1.indexOf(tag);
+            assert.ok(pos > idxHead && pos < idxHistH, `静态预设/世界书 ${tag} 应提升至头部 [Story Guidelines & World Settings]`);
+        }
+        for (const tailTag of ['<status_current_variables>', '<FORMAT>', '# 终局执行命令']) {
+            const pos = hText1.indexOf(tailTag);
+            assert.ok(pos > idxTailH, `动态状态/短执行锚点 ${tailTag} 应保留在尾部 [Post-History & Scene Instructions]`);
+        }
     });
 } finally {
     await plugin.exit();

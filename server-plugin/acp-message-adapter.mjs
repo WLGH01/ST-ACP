@@ -390,6 +390,110 @@ export const buildAcpPromptBlocks = ({
 
 const BALANCED_SHORT_ANCHOR_MAX_CHARS = 900;
 const CORE_TAIL_ANCHOR_RE = /<FORMAT>|# 终审执行规则|# 终局执行命令|<ry_rule_demographic_decoupling>/i;
+const HOIST_TRAILING_TOTAL_THRESHOLD = 1500;
+const DYNAMIC_TAIL_SECTION_RE = /<(?:status_current_variables|UpdateVariable|next_response|USER_INPUT|latest_human_message|FORMAT)\b|#\s*(?:终审执行规则|终局执行命令)/i;
+
+/**
+ * 将单条可能合并了多个顶层 XML/Markdown 区块的系统注记按顶层块拆分，
+ * 保证成对的顶层 `<Tag>...</Tag>`（如 `<status_current_variables>...</status_current_variables>`）
+ * 不会被内部空行拆碎。
+ */
+const splitTopLevelSystemSections = (note) => {
+    const clean = trimNormalized(note);
+    if (!clean) return [];
+    const lines = clean.split('\n');
+    const sections = [];
+    let current = [];
+    let openTag = '';
+    const flush = () => {
+        const text = current.join('\n').trim();
+        if (text) sections.push(text);
+        current = [];
+    };
+
+    for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        const trimmed = line.trim();
+        if (openTag) {
+            current.push(line);
+            if (new RegExp(`</${openTag}\\s*>`, 'i').test(trimmed)) {
+                openTag = '';
+                flush();
+            }
+            continue;
+        }
+        const openMatch = /^<([A-Za-z_][A-Za-z0-9_-]*)(?:\s[^<>]*)?>$/.exec(trimmed);
+        if (openMatch && !trimmed.endsWith('/>')) {
+            const tagName = openMatch[1];
+            const closeRe = new RegExp(`</${tagName}\\s*>`, 'i');
+            if (!closeRe.test(trimmed)) {
+                // 检查后续行是否存在对应闭合标签；若有则把整个标签块视为原子段
+                let hasCloseAhead = false;
+                for (let j = i + 1; j < lines.length; j += 1) {
+                    if (closeRe.test(lines[j])) {
+                        hasCloseAhead = true;
+                        break;
+                    }
+                }
+                if (hasCloseAhead) {
+                    flush();
+                    openTag = tagName;
+                    current.push(line);
+                    continue;
+                }
+            }
+        }
+        if (/^#\s+\S/.test(trimmed) && current.length > 0) {
+            flush();
+            current.push(line);
+            continue;
+        }
+        if (!trimmed && current.length > 0) {
+            const nextNonEmpty = lines.slice(i + 1).find(l => l.trim());
+            if (nextNonEmpty && (/^<[A-Za-z_][A-Za-z0-9_-]*(?:\s[^<>]*)?>/.test(nextNonEmpty.trim()) || /^#\s+\S/.test(nextNonEmpty.trim()))) {
+                flush();
+                continue;
+            }
+        }
+        current.push(line);
+    }
+    flush();
+    return sections.length ? sections : [clean];
+};
+
+/**
+ * 参考 RP-Hub 的头尾分离结构：
+ * 当首轮 `trailingSystemNotes` 总量较大（酒馆预设把 `<World_Laws>`、`<NSFW_Rule>`、
+ * `<Supplementary_Setting>`、长 Depth-0 世界书等静态规则放在聊天历史后）时，
+ * 自动将静态规则/世界书提升至头部 `[Story Guidelines & World Settings]`，
+ * 仅把动态变量与尾部短执行指令（`<status_current_variables>`、`<next_response>`、
+ * `<USER_INPUT>`、`<FORMAT>`、`# 终局执行命令` 等）留在 `[Post-History & Scene Instructions]`。
+ */
+const partitionTrailingNotesForFreshTurn = (trailingSystemNotes = []) => {
+    const list = (Array.isArray(trailingSystemNotes) ? trailingSystemNotes : [])
+        .map(n => trimNormalized(n))
+        .filter(Boolean);
+    if (!list.length) return { hoistedToLeading: [], keptAtTail: [] };
+
+    const totalChars = list.reduce((sum, item) => sum + item.length, 0);
+    if (totalChars <= HOIST_TRAILING_TOTAL_THRESHOLD) {
+        return { hoistedToLeading: [], keptAtTail: list };
+    }
+
+    const hoistedToLeading = [];
+    const keptAtTail = [];
+    for (const note of list) {
+        const sections = splitTopLevelSystemSections(note);
+        for (const sec of sections) {
+            if (DYNAMIC_TAIL_SECTION_RE.test(sec)) {
+                keptAtTail.push(sec);
+            } else {
+                hoistedToLeading.push(sec);
+            }
+        }
+    }
+    return { hoistedToLeading, keptAtTail };
+};
 
 export const resolveTrailingDedupPolicy = ({
     deduplicateTrailingNotes = false,
@@ -1128,10 +1232,14 @@ export const planAcpTurn = ({
         leadingSystem,
         trailingNotes: trailingSystemNotes
     });
+    const { hoistedToLeading, keptAtTail } = partitionTrailingNotesForFreshTurn(trailingSystemNotes);
+    const effectiveLeadingSystem = hoistedToLeading.length
+        ? [...leadingSystem, ...hoistedToLeading]
+        : leadingSystem;
     const promptBlocks = buildAcpPromptBlocks({
         entries: dialogueEntries,
-        leadingSystem,
-        trailingSystemNotes,
+        leadingSystem: effectiveLeadingSystem,
+        trailingSystemNotes: keptAtTail,
         tailReminderContent,
         prefillText,
         incremental: false

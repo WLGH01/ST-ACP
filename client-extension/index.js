@@ -28,6 +28,7 @@ const DEFAULT_SETTINGS = Object.freeze({
     allowQuietTasks: false,
     defaultReasoningEffort: '',
     sessionPolicy: 'incremental', // 'incremental' | 'auto_clean' | 'stateless'
+    compatAssistantPrefill: true,
     deduplicateTrailingNotes: true,
     trailingDedupMode: 'balanced',
     trailingRefreshInterval: 0,
@@ -1525,6 +1526,13 @@ const renderConsoleSettingsTabHtml = () => {
                 <button type="button" class="st-acp-seg-btn ${settings.sessionPolicy === 'auto_clean' ? 'is-active' : ''}" data-acp-policy="auto_clean" title="历史分歧 > 1 条或大改时自动洗白重建干净会话">大改自动洗白</button>
                 <button type="button" class="st-acp-seg-btn ${settings.sessionPolicy === 'stateless' ? 'is-active' : ''}" data-acp-policy="stateless" title="每轮新建独立临时会话全量直发，零上下文残留">每轮无状态</button>
             </div>
+            <label class="st-acp-toggle-row" style="margin:8px 0 0; padding:6px 8px;" title="参考 RPHub：自动剥离酒馆预设附加在末尾的短 assistant 预填楼层并挪至最末尾 [Prefill Hint]，避免把本轮用户消息埋进历史或每轮误判历史分叉（点击「继续生成」时自动豁免）">
+                <span class="st-acp-toggle-label"><b>兼容末尾 assistant 预填</b><span class="st-acp-muted-tag">自动将预设末尾预填挪至 [Prefill Hint]，保住缓存复用</span></span>
+                <span class="st-acp-switch-wrap">
+                    <input type="checkbox" class="st-acp-switch-input" data-acp-check="compat-prefill" ${settings.compatAssistantPrefill !== false ? 'checked' : ''}>
+                    <span class="st-acp-switch"></span>
+                </span>
+            </label>
         </div>
 
         <label class="st-acp-toggle-row" title="在酒馆聊天输入栏上方显示 ACP 底部状态栏胶囊（可随时收起）">
@@ -2317,6 +2325,16 @@ const bindCardEvents = (container) => {
         blockQuiet.addEventListener('change', () => {
             const s = getExtSettings();
             s.allowQuietTasks = !blockQuiet.checked;
+            saveExtSettings();
+            renderAllPanels({ forceConsole: true });
+        });
+    }
+
+    const compatPrefill = container.querySelector('[data-acp-check="compat-prefill"]');
+    if (compatPrefill) {
+        compatPrefill.addEventListener('change', () => {
+            const s = getExtSettings();
+            s.compatAssistantPrefill = Boolean(compatPrefill.checked);
             saveExtSettings();
             renderAllPanels({ forceConsole: true });
         });

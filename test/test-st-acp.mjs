@@ -1744,6 +1744,92 @@ rl.on('line', (line) => {
         const nativeSkillFile = path.join(wsDir, '.agents', 'skills', 'combat-skill', 'SKILL.md');
         assert.ok(await fs.stat(nativeSkillFile).then(() => true, () => false), '原生 Skill 模式应落盘至 .agents/skills/<slug>/SKILL.md');
     });
+
+    await checkAsync('预设提示词位置回归：末尾 assistant 预填剥离至 [Prefill Hint]、保留深度系统注记与跨轮缓存复用', async () => {
+        // 1) 首轮含前置系统预设 + 历史 + 本轮 user + depth-0 系统注记 + 预设末尾 assistant 预填 + 尾部提醒
+        const prefillTurn1 = planAcpTurn({
+            messages: [
+                { role: 'system', content: '主预设规则：严格第三人称。' },
+                { role: 'assistant', content: '夜色降临，酒馆灯火通明。' },
+                { role: 'user', content: '我推开木门走了进去。' },
+                { role: 'system', content: '深度0指令：请先输出思考再写正文。' },
+                { role: 'assistant', content: '<thinking>\n好的，我将开始续写：' }
+            ],
+            previousSession: null,
+            tailReminderContent: '不要省略环境描写。',
+            compatAssistantPrefill: true
+        });
+        assert.equal(prefillTurn1.mode, 'fresh');
+        assert.equal(prefillTurn1.prefillStripped, true, '应识别并剥离预设末尾 assistant 预填');
+        const text1 = prefillTurn1.promptBlocks[0].text;
+        const idxLead = text1.indexOf('[Story Guidelines & World Settings]');
+        const idxHist = text1.indexOf('[Conversation History]');
+        const idxCurrUser = text1.indexOf('[Current User Message]');
+        const idxPostHist = text1.indexOf('[Post-History & Scene Instructions]');
+        const idxTailRem = text1.indexOf('[Tail Reminder]');
+        const idxPrefill = text1.indexOf('[Prefill Hint]');
+        assert.ok(idxLead >= 0 && idxHist > idxLead && idxCurrUser > idxHist, '首轮应依次排列：前置预设 < 历史 < 当前用户消息');
+        assert.ok(idxPostHist > idxCurrUser && idxTailRem > idxPostHist && idxPrefill > idxTailRem, '尾部应依次排列：Post-History < Tail Reminder < Prefill Hint');
+        assert.ok(text1.includes('深度0指令：请先输出思考再写正文。'), '挂载在预填前的深度0系统注记必须保留在 Post-History 中');
+        assert.ok(!text1.includes('Continue seamlessly from the last assistant message above'), '剥离预填后不应误把本轮当成继续生成');
+
+        // 2) 模拟首轮生成完成并进入第二轮（旧预填已从历史消失，新轮末尾附带新预填），应无缝命中增量复用
+        const nextPrefix = computeNextConfirmedPrefix({
+            dialogueEntries: prefillTurn1.dialogueEntries,
+            assistantText: '木门吱呀作响，壁炉的暖意扑面而来。'
+        });
+        const prevSess = {
+            sessionId: 'sess-prefill-1',
+            systemHash: prefillTurn1.systemHash,
+            leadingSystemHashes: prefillTurn1.leadingSystemHashes,
+            rolloverMarkerDigest: prefillTurn1.rolloverMarkerDigest,
+            sentSystemNoteHashes: prefillTurn1.sentSystemNoteHashes,
+            ...nextPrefix
+        };
+        const prefillTurn2 = planAcpTurn({
+            messages: [
+                { role: 'system', content: '主预设规则：严格第三人称。' },
+                { role: 'assistant', content: '夜色降临，酒馆灯火通明。' },
+                { role: 'user', content: '我推开木门走了进去。' },
+                { role: 'assistant', content: '木门吱呀作响，壁炉的暖意扑面而来。' },
+                { role: 'user', content: '我走到吧台前坐下。' },
+                { role: 'system', content: '深度0指令：请先输出思考再写正文。' },
+                { role: 'assistant', content: '<thinking>\n继续续写：' }
+            ],
+            previousSession: prevSess,
+            trailingDedupMode: 'balanced',
+            compatAssistantPrefill: true
+        });
+        assert.equal(prefillTurn2.mode, 'reuse', '带预设预填的第二轮应命中 ACP 会话复用而非重建');
+        assert.equal(prefillTurn2.prefillStripped, true);
+        assert.ok(prefillTurn2.promptBlocks[0].text.includes('我走到吧台前坐下。'));
+        assert.ok(prefillTurn2.promptBlocks[0].text.includes('[Prefill Hint]'));
+
+        // 3) 端到端验证 /chat 传入 compatAssistantPrefill=true 时透传并正确放置 [Prefill Hint]
+        const prefillChatKey = 'char::502::prefill-e2e';
+        const turnPrefill = 'turn-prefill-e2e-1';
+        const resPrefill = await (await fetch(`${baseUrl}/api/plugins/antigravity-acp/chat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                turnId: turnPrefill,
+                conversationKey: prefillChatKey,
+                model: 'gemini-4-neon-high',
+                stream: false,
+                compatAssistantPrefill: true,
+                messages: [
+                    { role: 'system', content: '前置设定' },
+                    { role: 'assistant', content: '开场白' },
+                    { role: 'user', content: '你好' },
+                    { role: 'assistant', content: '<thinking>' }
+                ]
+            })
+        })).json();
+        assert.equal(resPrefill.ok, true);
+        const inspectPrefill = await (await fetch(`${baseUrl}/api/plugins/antigravity-acp/prompt-inspector?turnId=${encodeURIComponent(turnPrefill)}`)).json();
+        assert.ok(inspectPrefill.snapshot.promptText.includes('[Current User Message]'));
+        assert.ok(inspectPrefill.snapshot.promptText.includes('[Prefill Hint]'));
+    });
 } finally {
     await plugin.exit();
     await new Promise((resolve) => server.close(resolve));

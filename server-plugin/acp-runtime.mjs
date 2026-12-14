@@ -1532,6 +1532,7 @@ export class AcpRuntimeBridge {
         trailingDedupMode = '',
         trailingRefreshInterval = 0,
         forceRefreshTrailing = false,
+        compatAssistantPrefill = false,
         expandedToolItems = null,
         timeoutMs = DEFAULT_CHAT_IDLE_TIMEOUT_MS,
         signal = null,
@@ -1578,20 +1579,23 @@ export class AcpRuntimeBridge {
 
             const willLikelyBeFresh = Boolean(resetSession || sessionPolicy === 'stateless' || !existing?.sessionId);
             const tailReminder = !isAuxKey
-                ? this.promptLayersStore.consumeTailReminderForTurn(key, { isFreshSession: willLikelyBeFresh })
+                ? this.promptLayersStore.resolveTailReminderForTurn(key, { isFreshSession: willLikelyBeFresh })
                 : { triggered: false, reason: '', content: '', includeFullPreset: false };
 
-            const plan = planAcpTurn({
+            const buildTurnPlan = ({ prevSession = existing, forceReset = Boolean(resetSession) } = {}) => planAcpTurn({
                 messages,
-                previousSession: existing,
-                resetSession: Boolean(resetSession),
+                previousSession: prevSession,
+                resetSession: forceReset,
                 sessionPolicy,
                 deduplicateTrailingNotes: Boolean(deduplicateTrailingNotes),
                 trailingDedupMode,
                 trailingRefreshInterval,
                 tailReminderContent: tailReminder.content,
-                forceRefreshTrailing: Boolean(forceRefreshTrailing || tailReminder.includeFullPreset)
+                forceRefreshTrailing: Boolean(forceRefreshTrailing || tailReminder.includeFullPreset),
+                compatAssistantPrefill: Boolean(compatAssistantPrefill)
             });
+
+            const plan = buildTurnPlan();
 
             const executeWithPlan = async (currentPlan) => {
                 let sessionId = currentPlan.sessionId;
@@ -1627,14 +1631,7 @@ export class AcpRuntimeBridge {
                             this.sessions.delete(key);
                             this._persistSessions().catch(() => {});
                             sessionReused = false;
-                            currentPlan = planAcpTurn({
-                                messages,
-                                previousSession: null,
-                                resetSession: true,
-                                deduplicateTrailingNotes: Boolean(deduplicateTrailingNotes),
-                                trailingDedupMode,
-                                trailingRefreshInterval
-                            });
+                            currentPlan = buildTurnPlan({ prevSession: null, forceReset: true });
                         }
                     } else {
                         try {
@@ -1652,14 +1649,7 @@ export class AcpRuntimeBridge {
                                 this.sessions.delete(key);
                                 this._persistSessions().catch(() => {});
                                 sessionReused = false;
-                                currentPlan = planAcpTurn({
-                                    messages,
-                                    previousSession: null,
-                                    resetSession: true,
-                                    deduplicateTrailingNotes: Boolean(deduplicateTrailingNotes),
-                                    trailingDedupMode,
-                                    trailingRefreshInterval
-                                });
+                                currentPlan = buildTurnPlan({ prevSession: null, forceReset: true });
                             } else {
                                 throw error;
                             }
@@ -1686,10 +1676,13 @@ export class AcpRuntimeBridge {
                             await this._closeSessionQuietly(existing.sessionId);
                         }
                     }
-                    const sessionSysPrompt = layerSync.systemPromptAppend
-                        || (currentPlan.sessionSystemPrompt !== undefined
-                            ? currentPlan.sessionSystemPrompt
-                            : currentPlan.systemPrompt);
+                    const baseSessionSysPrompt = currentPlan.sessionSystemPrompt !== undefined
+                        ? currentPlan.sessionSystemPrompt
+                        : currentPlan.systemPrompt;
+                    const sessionSysPrompt = [
+                        String(baseSessionSysPrompt || '').trim(),
+                        String(layerSync.systemPromptAppend || '').trim()
+                    ].filter(Boolean).join('\n\n');
                     const created = await this._createConfiguredSession({
                         systemPrompt: sessionSysPrompt,
                         model,
@@ -2024,6 +2017,7 @@ export class AcpRuntimeBridge {
                         sessionEntry.updatedAt = Date.now();
                         sessionEntry.busy = false;
                         sessionEntry.needsResume = false;
+                        this.promptLayersStore.commitTailReminderTurn(key, tailReminder, { isFreshSession: !sessionReused });
                         await this._persistSessions();
                     }
 
@@ -2072,14 +2066,7 @@ export class AcpRuntimeBridge {
                 if (plan.mode === 'reuse' && isSessionNotFoundError(error) && !signal?.aborted) {
                     this.sessions.delete(key);
                     this._persistSessions().catch(() => {});
-                    const freshPlan = planAcpTurn({
-                        messages,
-                        previousSession: null,
-                        resetSession: true,
-                        deduplicateTrailingNotes: Boolean(deduplicateTrailingNotes),
-                        trailingDedupMode,
-                        trailingRefreshInterval
-                    });
+                    const freshPlan = buildTurnPlan({ prevSession: null, forceReset: true });
                     return await executeWithPlan(freshPlan);
                 }
                 throw error;

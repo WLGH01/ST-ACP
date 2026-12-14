@@ -287,20 +287,19 @@ export class AcpPromptLayersStore {
     }
 
     /**
-     * 判断本轮是否触发尾部提醒，返回提醒正文及是否需要同时重灌完整尾注。
-     * 若本轮由「下轮预约」触发，会在消费后自动复位预约开关。
+     * 只读决策本轮是否触发尾部提醒，不提前推进计数或复位预约开关（参考 RPHub）。
+     * 仅在轮次成功后调用 commitTailReminderTurn 提交状态，避免失败/取消时丢失预约。
      */
-    consumeTailReminderForTurn(conversationKey, { isFreshSession = false } = {}) {
+    resolveTailReminderForTurn(conversationKey, { isFreshSession = false } = {}) {
         this._ensureLoadedSync();
         const key = String(conversationKey || '').trim().slice(0, 160);
         const state = this.getState(key);
         const tr = state.effective.tailReminder || DEFAULT_TAIL_REMINDER;
         const pending = Boolean(state.nextTailPending);
 
-        if (isFreshSession && key) {
-            this.data.tailTurnCounters[key] = 0;
-        }
-        const prevCount = Math.max(0, Math.floor(Number(this.data.tailTurnCounters[key]) || 0));
+        const prevCount = isFreshSession
+            ? 0
+            : Math.max(0, Math.floor(Number(this.data.tailTurnCounters[key]) || 0));
         const nextCount = isFreshSession ? 1 : prevCount + 1;
 
         let triggered = false;
@@ -316,20 +315,43 @@ export class AcpPromptLayersStore {
             reason = 'interval';
         }
 
-        if (key) {
-            this.data.tailTurnCounters[key] = (triggered && tr.mode === 'interval' && !pending) ? 0 : nextCount;
-            if (pending && this.data.chats[key]) {
-                this.data.chats[key].nextTailPending = false;
-                void this._persist();
-            }
-        }
-
         const content = String(tr.content || '').trim();
         return {
             triggered: Boolean(triggered && (content || tr.includeFullPreset)),
             reason,
             content: triggered ? content : '',
-            includeFullPreset: Boolean(triggered && tr.includeFullPreset)
+            includeFullPreset: Boolean(triggered && tr.includeFullPreset),
+            _pendingConsumed: pending,
+            _nextCount: nextCount,
+            _mode: tr.mode
+        };
+    }
+
+    commitTailReminderTurn(conversationKey, resolution = null, { isFreshSession = false } = {}) {
+        this._ensureLoadedSync();
+        const key = String(conversationKey || '').trim().slice(0, 160);
+        if (!key) return;
+        const res = resolution || this.resolveTailReminderForTurn(key, { isFreshSession });
+        const mode = String(res._mode || this.getState(key).effective.tailReminder?.mode || 'off');
+        const nextCount = Number(res._nextCount) || 1;
+        this.data.tailTurnCounters[key] = (res.triggered && mode === 'interval' && !res._pendingConsumed) ? 0 : nextCount;
+        if (res._pendingConsumed && this.data.chats[key]) {
+            this.data.chats[key].nextTailPending = false;
+            void this._persist();
+        }
+    }
+
+    /**
+     * 兼容旧调用方：一步完成尾部提醒解析与提交。
+     */
+    consumeTailReminderForTurn(conversationKey, { isFreshSession = false } = {}) {
+        const res = this.resolveTailReminderForTurn(conversationKey, { isFreshSession });
+        this.commitTailReminderTurn(conversationKey, res, { isFreshSession });
+        return {
+            triggered: res.triggered,
+            reason: res.reason,
+            content: res.content,
+            includeFullPreset: res.includeFullPreset
         };
     }
 

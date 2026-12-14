@@ -237,6 +237,7 @@ export const buildAcpPromptBlocks = ({
     syncedDialogueEntries = [],
     trailingSystemNotes = [],
     tailReminderContent = '',
+    prefillText = '',
     incremental = false
 }) => {
     const blocks = [];
@@ -326,6 +327,11 @@ export const buildAcpPromptBlocks = ({
     const cleanTailReminder = trimNormalized(tailReminderContent);
     if (cleanTailReminder) {
         textSections.push(`[Tail Reminder]\n${cleanTailReminder}`);
+    }
+
+    const cleanPrefill = trimNormalized(prefillText);
+    if (cleanPrefill) {
+        textSections.push(`[Prefill Hint]\nStart your response seamlessly following this prefill:\n${cleanPrefill}`);
     }
 
     const combinedText = textSections.join('\n\n').trim() || 'Continue.';
@@ -849,6 +855,34 @@ const analyzeSlidingWindowAlignment = (expectedFingerprints, priorEntries, fallb
     };
 };
 
+/**
+ * 兼容「末尾 assistant 预填」（参考 RPHub）：
+ * 当 compatAssistantPrefill 为 true 且末尾消息为预设附带的短 assistant 预填（非用户继续生成），
+ * 将其从对话历史视图中剥离以免破坏前缀指纹或将本轮用户消息埋入 [Conversation History]，
+ * 其前置系统注记合并回 trailingSystemNotes，预填正文追加到最末尾 [Prefill Hint]。
+ */
+const stripTrailingAssistantPrefill = (dialogueEntries, { compatAssistantPrefill = false } = {}) => {
+    if (!compatAssistantPrefill || !Array.isArray(dialogueEntries) || dialogueEntries.length < 2) {
+        return { entries: dialogueEntries, prefillText: '', rescuedSystemNotes: [] };
+    }
+    const last = dialogueEntries[dialogueEntries.length - 1];
+    const prev = dialogueEntries[dialogueEntries.length - 2];
+    if (
+        last?.role === 'assistant'
+        && prev?.role === 'user'
+        && last.trimmedText
+        && last.trimmedText.length <= 1500
+        && !last.images?.length
+    ) {
+        return {
+            entries: dialogueEntries.slice(0, -1),
+            prefillText: last.trimmedText,
+            rescuedSystemNotes: Array.isArray(last.precedingSystemNotes) ? last.precedingSystemNotes : []
+        };
+    }
+    return { entries: dialogueEntries, prefillText: '', rescuedSystemNotes: [] };
+};
+
 export const planAcpTurn = ({
     messages,
     previousSession = null,
@@ -858,10 +892,17 @@ export const planAcpTurn = ({
     trailingDedupMode = '',
     trailingRefreshInterval = 0,
     tailReminderContent = '',
-    forceRefreshTrailing = false
+    forceRefreshTrailing = false,
+    compatAssistantPrefill = false
 }) => {
     const parsed = splitChatMessages(messages);
-    const { leadingSystem, dialogueEntries, trailingSystemNotes, systemPrompt, systemHash } = parsed;
+    const { leadingSystem, systemPrompt, systemHash } = parsed;
+    const stripped = stripTrailingAssistantPrefill(parsed.dialogueEntries, { compatAssistantPrefill });
+    const dialogueEntries = stripped.entries;
+    const prefillText = stripped.prefillText;
+    const trailingSystemNotes = stripped.rescuedSystemNotes.length
+        ? [...stripped.rescuedSystemNotes, ...parsed.trailingSystemNotes]
+        : parsed.trailingSystemNotes;
     const sessionSystemPrompt = buildAcpSessionFraming();
     const leadingSystemHashes = collectLeadingSystemHashes(leadingSystem);
     const rolloverMarkerDigest = extractRolloverMarkerDigest(leadingSystem);
@@ -983,6 +1024,7 @@ export const planAcpTurn = ({
             syncedDialogueEntries,
             trailingSystemNotes: incrementalTrailingNotes,
             tailReminderContent,
+            prefillText,
             incremental: true
         });
         const sentBytes = Buffer.byteLength(promptBlocks?.[0]?.text || '', 'utf8');
@@ -1008,6 +1050,7 @@ export const planAcpTurn = ({
             reuseTurnsSinceTrailingRefresh: nextReuseTurnsSinceRefresh,
             trailingRefreshed: shouldForceRefresh,
             trailingDedupMode: policy.mode,
+            prefillStripped: Boolean(prefillText),
             inputEntryCount: dialogueEntries.length,
             diffStats: { rawInputBytes, sentBytes, savedPct }
         };
@@ -1023,6 +1066,7 @@ export const planAcpTurn = ({
         leadingSystem,
         trailingSystemNotes,
         tailReminderContent,
+        prefillText,
         incremental: false
     });
     const sentBytes = Buffer.byteLength(promptBlocks?.[0]?.text || '', 'utf8');
@@ -1042,6 +1086,7 @@ export const planAcpTurn = ({
         reuseTurnsSinceTrailingRefresh: 0,
         trailingRefreshed: false,
         trailingDedupMode: policy.mode,
+        prefillStripped: Boolean(prefillText),
         inputEntryCount: dialogueEntries.length,
         diffStats: { rawInputBytes, sentBytes, savedPct }
     };

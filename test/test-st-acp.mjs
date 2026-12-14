@@ -1829,6 +1829,66 @@ rl.on('line', (line) => {
         const inspectPrefill = await (await fetch(`${baseUrl}/api/plugins/antigravity-acp/prompt-inspector?turnId=${encodeURIComponent(turnPrefill)}`)).json();
         assert.ok(inspectPrefill.snapshot.promptText.includes('[Current User Message]'));
         assert.ok(inspectPrefill.snapshot.promptText.includes('[Prefill Hint]'));
+
+        // 4) 复现真实酒馆预设：[Start a new Chat] 之前含 user/assistant 角色预设与角色卡/世界书
+        const stRealTurn1 = planAcpTurn({
+            messages: [
+                { role: 'system', content: '顶层主预设规则：严格沉浸式叙事。' },
+                { role: 'user', content: '请确认你已理解以上写作规范。' },
+                { role: 'assistant', content: '好的，我已完全理解并严格遵守。' },
+                { role: 'system', content: '角色卡设定与常驻世界书 A。\n\n[Start a new Chat]' },
+                { role: 'assistant', content: '夜色降临，公寓窗外微风凉爽。' },
+                { role: 'user', content: '我揉了揉眼睛坐起身。' },
+                { role: 'system', content: 'Post-History 尾注指令。' }
+            ],
+            previousSession: null
+        });
+        assert.equal(stRealTurn1.mode, 'fresh');
+        assert.equal(stRealTurn1.dialogueEntries.length, 2, '[Start a new Chat] 之前的预设 user/assistant 不应计入真实对话历史');
+        const realText1 = stRealTurn1.promptBlocks[0].text;
+        const posGuide = realText1.indexOf('[Story Guidelines & World Settings]');
+        const posHist = realText1.indexOf('[Conversation History]');
+        const posWorldA = realText1.indexOf('角色卡设定与常驻世界书 A');
+        const posPresetAck = realText1.indexOf('好的，我已完全理解并严格遵守');
+        const posGreeting = realText1.indexOf('夜色降临，公寓窗外微风凉爽');
+        assert.ok(posGuide >= 0 && posPresetAck > posGuide && posWorldA > posPresetAck && posHist > posWorldA && posGreeting > posHist,
+            '预设框架、角色卡与前置世界书必须位于 [Story Guidelines & World Settings] 内，[Conversation History] 仅从开场白开始');
+
+        // 5) 第二轮续聊：前置世界书新增动态条目 + 历史中段 Depth-N 动态注记均应通过 [Updated Worldbook & System Context] 送达，且保持复用
+        const stRealNext = computeNextConfirmedPrefix({
+            dialogueEntries: stRealTurn1.dialogueEntries,
+            assistantText: '她笑着递来一杯温水。'
+        });
+        const stRealSess = {
+            sessionId: 'sess-real-st-1',
+            systemHash: stRealTurn1.systemHash,
+            leadingSystemHashes: stRealTurn1.leadingSystemHashes,
+            rolloverMarkerDigest: stRealTurn1.rolloverMarkerDigest,
+            sentSystemNoteHashes: stRealTurn1.sentSystemNoteHashes,
+            ...stRealNext
+        };
+        const stRealTurn2 = planAcpTurn({
+            messages: [
+                { role: 'system', content: '顶层主预设规则：严格沉浸式叙事。' },
+                { role: 'user', content: '请确认你已理解以上写作规范。' },
+                { role: 'assistant', content: '好的，我已完全理解并严格遵守。' },
+                { role: 'system', content: '角色卡设定与常驻世界书 A。\n\n动态触发世界书 B：向阳路小区夜市开放。\n\n[Start a new Chat]' },
+                { role: 'assistant', content: '夜色降临，公寓窗外微风凉爽。' },
+                { role: 'system', content: 'Depth-2 动态提醒：注意主角当前体力正常。' },
+                { role: 'user', content: '我揉了揉眼睛坐起身。' },
+                { role: 'assistant', content: '她笑着递来一杯温水。' },
+                { role: 'user', content: '我们去夜市逛逛吧。' },
+                { role: 'system', content: 'Post-History 尾注指令。' }
+            ],
+            previousSession: stRealSess,
+            trailingDedupMode: 'balanced'
+        });
+        assert.equal(stRealTurn2.mode, 'reuse', '新增动态世界书与 Depth-N 注记时应继续复用 ACP 会话');
+        const realText2 = stRealTurn2.promptBlocks[0].text;
+        assert.ok(realText2.includes('[Updated Worldbook & System Context]'));
+        assert.ok(realText2.includes('动态触发世界书 B：向阳路小区夜市开放'), '前置新增动态世界书应增量下发');
+        assert.ok(realText2.includes('Depth-2 动态提醒：注意主角当前体力正常'), '历史中段新增 Depth-N 系统注记不得被静默丢弃');
+        assert.ok(!realText2.includes('角色卡设定与常驻世界书 A'), '未变动的常驻世界书不应重复下发');
     });
 } finally {
     await plugin.exit();

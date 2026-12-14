@@ -103,6 +103,35 @@ const normalizeRole = (role) => {
     return 'user';
 };
 
+const START_NEW_CHAT_LINE_RE = /^\s*\[Start a new Chat\]\s*$/m;
+
+/**
+ * 查找 SillyTavern 预设区与真实聊天历史之间的 `[Start a new Chat]` 分界索引。
+ * 若预设在 `[Start a new Chat]` 之前包含 user/assistant 角色的框架/破限条目，
+ * 这些条目连同角色卡与前置世界书都应留在 `leadingSystem`（[Story Guidelines & World Settings]），
+ * 而非提前切入 `[Conversation History]`。
+ */
+const findPreChatBoundaryIndex = (list) => {
+    let boundary = -1;
+    let hasDialogueAfter = false;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+        const raw = list[i];
+        if (!raw || typeof raw !== 'object') continue;
+        const role = normalizeRole(raw.role);
+        if (role !== 'system') {
+            hasDialogueAfter = true;
+            continue;
+        }
+        if (!hasDialogueAfter) continue;
+        const extracted = extractMessageParts(raw.content);
+        if (START_NEW_CHAT_LINE_RE.test(extracted.text)) {
+            boundary = i;
+            break;
+        }
+    }
+    return boundary;
+};
+
 /**
  * 将 SillyTavern messages[] 拆分为前置静态系统设定、对话条目流与后置系统提示。
  */
@@ -112,8 +141,10 @@ export const splitChatMessages = (messages = []) => {
     const dialogueEntries = [];
     let pendingDynamicSystem = [];
     let seenDialogue = false;
+    const preChatBoundaryIdx = findPreChatBoundaryIndex(list);
 
-    for (const raw of list) {
+    for (let idx = 0; idx < list.length; idx += 1) {
+        const raw = list[idx];
         if (!raw || typeof raw !== 'object') continue;
         const role = normalizeRole(raw.role);
         const name = String(raw.name || '').trim();
@@ -136,6 +167,20 @@ export const splitChatMessages = (messages = []) => {
             }
         }
         const trimmed = text.trim();
+
+        // 在 `[Start a new Chat]` 边界之前的预设条目（含 user/assistant 角色预设与角色卡/世界书）
+        // 统一归入 leadingSystem（[Story Guidelines & World Settings]），避免污染 [Conversation History]
+        if (preChatBoundaryIdx >= 0 && idx <= preChatBoundaryIdx && !images.length) {
+            if (!trimmed) continue;
+            if (role === 'system') {
+                const cleanedMarker = trimmed.replace(/^\s*\[Start a new Chat\]\s*$/gm, '').trim();
+                if (cleanedMarker) leadingSystem.push(cleanedMarker);
+            } else {
+                const header = formatRoleHeader({ role, name });
+                leadingSystem.push(`${header}\n${trimmed}`);
+            }
+            continue;
+        }
 
         if (role === 'system') {
             if (!trimmed) continue;
@@ -297,9 +342,14 @@ export const buildAcpPromptBlocks = ({
             if (notesBlock) historyLines.push(notesBlock);
 
             const isFinalUser = i === lastIndex && entry.role === 'user';
-            if (isFinalUser && i > 0) {
+            if (isFinalUser) {
                 if (historyLines.length) {
-                    textSections.push(`[Conversation History]\n${historyLines.join('\n\n')}`);
+                    const hasHistoryEntries = i > 0;
+                    if (hasHistoryEntries) {
+                        textSections.push(`[Conversation History]\n${historyLines.join('\n\n')}`);
+                    } else {
+                        textSections.push(historyLines.join('\n\n'));
+                    }
                     historyLines.length = 0;
                 }
                 const header = entry.name ? `[Current User Message (${entry.name})]` : '[Current User Message]';
@@ -1000,8 +1050,18 @@ export const planAcpTurn = ({
         const shouldForceRefresh = Boolean(forceRefreshTrailing) || (policy.mode !== 'off' && policy.refreshInterval > 0 && nextTurns >= policy.refreshInterval);
         const nextReuseTurnsSinceRefresh = (policy.mode === 'off' || shouldForceRefresh) ? 0 : nextTurns;
 
-        const filteredLeadingDelta = incrementalLeadingNotes.length
-            ? takeUnseenSystemNotes(incrementalLeadingNotes, sentSystemNoteHashes, {
+        const earlierDynamicNotes = [];
+        for (let i = 0; i < Math.min(deltaSliceStart, dialogueEntries.length); i += 1) {
+            const notes = dialogueEntries[i]?.precedingSystemNotes;
+            if (Array.isArray(notes) && notes.length) {
+                earlierDynamicNotes.push(...notes);
+            }
+        }
+        const combinedLeadingCandidates = earlierDynamicNotes.length
+            ? [...incrementalLeadingNotes, ...earlierDynamicNotes]
+            : incrementalLeadingNotes;
+        const filteredLeadingDelta = combinedLeadingCandidates.length
+            ? takeUnseenSystemNotes(combinedLeadingCandidates, sentSystemNoteHashes, {
                 mode: 'full',
                 forceRefresh: false
             })

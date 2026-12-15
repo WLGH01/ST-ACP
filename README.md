@@ -43,20 +43,20 @@ ST-ACP/
 │   ├── acp-bridge-core.js
 │   └── style.css
 ├── scripts/
-│   └── install-unraid.sh   # Unraid 一键安装脚本
+│   └── install-docker.sh   # Docker 一键安装/升级脚本
 └── test/
     └── test-st-acp.mjs     # 零外部依赖端到端自动化测试
 ```
 
 ---
 
-## Unraid Docker 安装与使用
+## Docker 安装与使用
 
-### 1. 一键安装（Unraid 宿主机）
+### 1. 一键安装（Docker 宿主机）
 
 ```bash
 git clone https://github.com/WLGH01/ST-ACP.git /tmp/ST-ACP
-bash /tmp/ST-ACP/scripts/install-unraid.sh /mnt/user/appdata/STConfig SillyTavern
+bash /tmp/ST-ACP/scripts/install-docker.sh /mnt/user/appdata/STConfig SillyTavern
 ```
 
 脚本会自动完成：
@@ -64,6 +64,12 @@ bash /tmp/ST-ACP/scripts/install-unraid.sh /mnt/user/appdata/STConfig SillyTaver
 2. 复制 `server-plugin/` 到 `Plugins/antigravity-acp/`、`client-extension/` 到 `Extensions/antigravity-acp/`；
 3. 开启 `Config/config.yaml` 的 `enableServerPlugins: true`（自动备份原文件）；
 4. 重启 `SillyTavern` 容器。
+
+如需同时升级已安装的官方 `agy` CLI（例如升级到最新版本），加上 `--upgrade-agy` 参数即可：
+
+```bash
+bash /tmp/ST-ACP/scripts/install-docker.sh --upgrade-agy /mnt/user/appdata/STConfig SillyTavern
+```
 
 ### 2. 日常使用（和原先 API 一样）
 

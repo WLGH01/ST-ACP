@@ -35,7 +35,7 @@ export const translateAcpError = (message, statusCode = 0, code = '', acpStatus 
     const raw = String(message || '').trim();
     const lower = raw.toLowerCase();
     if (code === 'ENOENT' || lower.includes('未检测到官方 antigravity cli')) {
-        return raw || '未检测到容器内官方 Antigravity CLI（agy），请运行 scripts/install-unraid.sh 安装到持久化目录 data/_acp/bin/agy';
+        return raw || '未检测到容器内官方 Antigravity CLI（agy），请运行 scripts/install-docker.sh 安装到持久化目录 data/_acp/bin/agy';
     }
     if (statusCode === 404) {
         return '未检测到 ST-ACP 服务端插件（返回 404）：请确认 config.yaml 已开启 enableServerPlugins: true 并重启了 SillyTavern 容器';

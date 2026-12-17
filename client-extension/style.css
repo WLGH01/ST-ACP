@@ -288,6 +288,27 @@
     box-shadow: inset 0 0 0 1px rgba(45, 212, 191, 0.45);
 }
 
+/* 酒馆的 .menu_button 默认使用 min-content，会把中文按钮挤成单列。 */
+.st-acp-rollover-box > .menu_button[data-acp-action="keep-alive"] {
+    box-sizing: border-box;
+    width: 100%;
+    margin: 8px 0 0;
+    padding: 6px 8px;
+    font-size: 0.86em;
+    line-height: 1.4;
+    text-wrap: balance;
+}
+
+.st-acp-seg > [data-acp-dedup-mode] {
+    min-width: 0;
+    padding-inline: 2px;
+    white-space: nowrap;
+}
+
+.st-acp-seg:has(> [data-acp-dedup-mode]) {
+    grid-template-columns: 1fr minmax(max-content, 1fr) 1fr;
+}
+
 .st-acp-inline-input {
     display: flex;
     align-items: center;

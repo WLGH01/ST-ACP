@@ -18,6 +18,8 @@ import crypto from 'node:crypto';
 import {
     ACP_PROMPT_TOO_LARGE_ERROR_CODE,
     computeNextConfirmedPrefix,
+    countBodyHan,
+    normalizeBodyTarget,
     planAcpPromptChunks,
     planAcpTurn,
     resolveAcpModelAndThought,
@@ -1551,6 +1553,7 @@ export class AcpRuntimeBridge {
         deduplicateTrailingNotes = false,
         trailingDedupMode = '',
         trailingRefreshInterval = 0,
+        bodyTarget = 0,
         forceRefreshTrailing = false,
         compatAssistantPrefill = false,
         expandedToolItems = null,
@@ -1590,6 +1593,7 @@ export class AcpRuntimeBridge {
 
             // 同步三层提示词（AGENTS.md / systemPrompt / 尾部提醒）与只读工具提示词库
             const isAuxKey = key.startsWith('aux::');
+            const target = isAuxKey ? 0 : normalizeBodyTarget(bodyTarget);
             const layerSync = !isAuxKey
                 ? await this.promptLayersStore.syncWorkspace(this.workspaceDir, key, { expandedToolItems })
                 : { changed: false, toolGuardrailMode: 'none', hasTools: false, systemPromptAppend: '', allowedReadDirs: [] };
@@ -1612,6 +1616,7 @@ export class AcpRuntimeBridge {
                 trailingDedupMode,
                 trailingRefreshInterval,
                 tailReminderContent: tailReminder.content,
+                bodyTarget: target,
                 forceRefreshTrailing: Boolean(forceRefreshTrailing || tailReminder.includeFullPreset || keepAlivePending),
                 compatAssistantPrefill: Boolean(compatAssistantPrefill)
             });
@@ -2004,6 +2009,10 @@ export class AcpRuntimeBridge {
                         outputText: fullText,
                         reasoningText: fullReasoning
                     });
+                    if (usage && !isAuxKey) {
+                        usage.body_han = countBodyHan(fullText);
+                        usage.body_target = target;
+                    }
                     if (usage) onEvent?.({ type: 'usage', usage });
 
                     if (keepAlivePending) this.pendingKeepAlive.delete(key);

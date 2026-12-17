@@ -586,6 +586,7 @@ export const createStAcpFetchInterceptor = ({
                     conversationKey,
                     model: String(payload.model || ''),
                     messages: finalMessages,
+                    bodyTarget: !isQuiet && !isTest && settings.bodyTargetEnabled === true ? settings.bodyTarget : 0,
                     reasoningEffort,
                     assistantName,
                     chatLabel,

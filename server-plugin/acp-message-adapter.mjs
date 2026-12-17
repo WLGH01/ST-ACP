@@ -276,6 +276,21 @@ const formatSyncedDialogueBlock = (entries = []) => {
     return `[Synced Dialogue]\n以下为当前已对齐的最新剧情对话（按时间顺序，截止到本轮用户消息之前）。此前同轮或被修改的旧草稿已作废，请仅以本段对话作为最新剧情基准继续叙事，不要复述这些内容。\n\n${lines.join('\n\n')}`;
 };
 
+export const normalizeBodyTarget = value =>
+    Number.isSafeInteger(value) && value > 0 && value <= 100000 ? value : 0;
+
+// 先排除非正文，避免思考过程里的示例 <content> 被当成真正的正文。
+export function countBodyHan(text) {
+    const cleaned = String(text || '')
+        .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
+        .replace(/<(thinking|think|thought|cot|reasoning|UpdateVariable|statusblock|status|details|script|style|tool_call|tool_result)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '')
+        .replace(/image###[\s\S]*?###/gi, '')
+        .replace(/!\[[^\]]*\]\([^)]*\)/g, '');
+    const sections = [...cleaned.matchAll(/<content\b[^>]*>([\s\S]*?)(?:<\/content\s*>|$)/gi)];
+    const body = sections.length ? sections.map(m => m[1]).join('') : cleaned;
+    return (body.replace(/<\/?[a-z][^>]*>/gi, '').match(/\p{Unified_Ideograph}/gu) || []).length;
+}
+
 export const buildAcpPromptBlocks = ({
     entries,
     leadingSystem = [],
@@ -283,6 +298,7 @@ export const buildAcpPromptBlocks = ({
     syncedDialogueEntries = [],
     trailingSystemNotes = [],
     tailReminderContent = '',
+    bodyTarget = 0,
     prefillText = '',
     incremental = false
 }) => {
@@ -378,6 +394,14 @@ export const buildAcpPromptBlocks = ({
     const cleanTailReminder = trimNormalized(tailReminderContent);
     if (cleanTailReminder) {
         textSections.push(`[Tail Reminder]\n${cleanTailReminder}`);
+    }
+
+    // 放在去重之后，保留 assistant 预填的末尾位置，避免改变会话前缀。
+    const target = normalizeBodyTarget(bodyTarget);
+    if (target) {
+        textSections.push('[本轮正文字数]\n本轮新增正文以 ' + target + ' 个汉字为目标，尽量接近且不要超过。'
+            + '按原预设格式输出，若有 <content> 则只计算其中的正文。标点、思考、状态栏、变量更新和生图标签不计入字数。'
+            + '接近目标时自然收束，保留预设要求的其他区块，不输出字数统计。本条仅适用于本轮。');
     }
 
     const cleanPrefill = trimNormalized(prefillText);
@@ -1071,6 +1095,7 @@ export const planAcpTurn = ({
     trailingDedupMode = '',
     trailingRefreshInterval = 0,
     tailReminderContent = '',
+    bodyTarget = 0,
     forceRefreshTrailing = false,
     compatAssistantPrefill = false
 }) => {
@@ -1216,6 +1241,7 @@ export const planAcpTurn = ({
             syncedDialogueEntries,
             trailingSystemNotes: incrementalTrailingNotes,
             tailReminderContent,
+            bodyTarget,
             prefillText,
             incremental: true
         });
@@ -1262,6 +1288,7 @@ export const planAcpTurn = ({
         leadingSystem: effectiveLeadingSystem,
         trailingSystemNotes: keptAtTail,
         tailReminderContent,
+        bodyTarget,
         prefillText,
         incremental: false
     });

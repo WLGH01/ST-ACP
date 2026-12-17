@@ -77,6 +77,8 @@ const normalizeLedgerRecord = (raw) => {
         inputTokens,
         cachedTokens,
         outputTokens,
+        bodyHan: Number.isSafeInteger(raw.bodyHan) ? nonNegInt(raw.bodyHan) : null,
+        bodyTarget: nonNegInt(raw.bodyTarget),
         thoughtTokens,
         totalTokens,
         rawInputBytes: nonNegInt(raw.rawInputBytes),

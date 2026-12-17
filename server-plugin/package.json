@@ -1,6 +1,6 @@
 {
   "name": "st-antigravity-acp-server-plugin",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Native Google Antigravity ACP server plugin for SillyTavern (zero OpenAI proxy, per-user isolated)",
   "type": "module",
   "main": "index.mjs",

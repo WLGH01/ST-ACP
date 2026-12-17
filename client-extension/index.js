@@ -32,6 +32,8 @@ const DEFAULT_SETTINGS = Object.freeze({
     deduplicateTrailingNotes: true,
     trailingDedupMode: 'balanced',
     trailingRefreshInterval: 0,
+    bodyTargetEnabled: false,
+    bodyTarget: 1500,
     autoRolloverEnabled: false,
     rolloverFloorInterval: 30,
     rolloverContextTokens: 300000,
@@ -119,6 +121,10 @@ const getExtSettings = () => {
     }
     const target = ctx.extensionSettings[MODULE_KEY];
     if (typeof target.allowQuietTasks !== 'boolean') target.allowQuietTasks = false;
+    if (typeof target.bodyTargetEnabled !== 'boolean') target.bodyTargetEnabled = false;
+    if (!Number.isSafeInteger(target.bodyTarget) || target.bodyTarget < 1 || target.bodyTarget > 100000) {
+        target.bodyTarget = DEFAULT_SETTINGS.bodyTarget;
+    }
     if (typeof target.defaultReasoningEffort !== 'string') target.defaultReasoningEffort = '';
     if (!['incremental', 'auto_clean', 'stateless'].includes(String(target.sessionPolicy || ''))) {
         target.sessionPolicy = DEFAULT_SETTINGS.sessionPolicy;
@@ -297,6 +303,8 @@ if (!window.__ST_ACP_FETCH_PATCHED__) {
             const cachedTokens = Number(usage?.prompt_tokens_details?.cached_tokens || 0);
             if (promptTokens > 0) {
                 state.lastUsage = {
+                    bodyHan: usage.body_han,
+                    bodyTarget: usage.body_target,
                     promptTokens,
                     cachedTokens,
                     cacheEstimated: Boolean(usage?.cache_estimated || usage?.estimated),
@@ -1065,8 +1073,17 @@ const renderConsolePeriodBarHtml = (extraButtonsHtml = '') => {
     `;
 };
 
+const formatBodyCount = record => {
+    if (!Number.isSafeInteger(record?.bodyHan)) return '';
+    const target = record.bodyTarget;
+    return target > 0 ? `${record.bodyHan} / ${target} 字` : `${record.bodyHan} 字`;
+};
+
 const renderConsoleUsageTabHtml = () => {
     const dash = state.usageDashboard;
+    const key = getCurrentConversationKey();
+    const lastBody = formatBodyCount(state.lastUsage)
+        || formatBodyCount(dash?.recent?.find(r => r.conversationKey === key && r.bodyHan != null));
     const s = dash?.summary || {
         calls: 0, okCalls: 0, errorCalls: 0, cancelledCalls: 0,
         reusedCalls: 0, resumedCalls: 0, freshCalls: 0, chunkedCalls: 0,
@@ -1105,6 +1122,7 @@ const renderConsoleUsageTabHtml = () => {
                 <div class="st-acp-kpi-label">总 Token 消耗</div>
                 <div class="st-acp-kpi-value">${escapeHtml(formatCompactTokens(s.totalTokens))}</div>
                 <div class="st-acp-kpi-sub">输出 ${escapeHtml(formatCompactTokens(s.outputTokens))} · 思考 ${escapeHtml(formatCompactTokens(s.thoughtTokens))}</div>
+                <div class="st-acp-kpi-sub" title="当前聊天最近一次完成的回复，按汉字统计，斜线后为当轮目标">本聊天上轮正文 ${escapeHtml(lastBody || '—')}</div>
             </div>
             <div class="st-acp-kpi-card">
                 <div class="st-acp-kpi-label">调用与会话复用</div>
@@ -1525,7 +1543,10 @@ const renderConsoleDetailsTabHtml = () => {
                                     <div class="st-acp-cell-sub"><code>${escapeHtml(r.modelId)}</code></div>
                                 </td>
                                 <td title="${escapeHtml(r.reuseReason || '')}"><span class="st-acp-mini-badge mode-${escapeHtml(r.sessionMode)}">${escapeHtml(modeLabel(r))}</span></td>
-                                <td class="st-acp-mono">${escapeHtml(formatCompactTokens(r.inputTokens))} / <b class="st-acp-pct-cell">${escapeHtml(formatCompactTokens(r.cachedTokens))}</b> / ${escapeHtml(formatCompactTokens(r.outputTokens))}</td>
+                                <td class="st-acp-mono">
+                                    ${escapeHtml(formatCompactTokens(r.inputTokens))} / <b class="st-acp-pct-cell">${escapeHtml(formatCompactTokens(r.cachedTokens))}</b> / ${escapeHtml(formatCompactTokens(r.outputTokens))}
+                                    ${r.bodyHan != null ? `<div class="st-acp-cell-sub">正文 ${escapeHtml(formatBodyCount(r))}</div>` : ''}
+                                </td>
                                 <td class="st-acp-pct-cell" title="${r.cacheEstimated ? 'ACP 未返回缓存字段，已按会话前缀本地估算' : 'ACP 原生返回'}">${r.cacheEstimated ? '~' : ''}${r.cacheHitRatePct}%</td>
                                 <td class="st-acp-mono">${r.savedPct > 0 ? `<b class="st-acp-pct-cell">-${r.savedPct}%</b>` : '-'}</td>
                                 <td class="st-acp-mono">${escapeHtml(formatDurationMs(r.durationMs))}</td>
@@ -1610,6 +1631,20 @@ const renderConsoleSettingsTabHtml = () => {
                 <span class="st-acp-switch"></span>
             </span>
         </label>
+
+        <div class="st-acp-rollover-box">
+            <label class="st-acp-toggle-row">
+                <span class="st-acp-toggle-label"><b>正文字数控制</b><span class="st-acp-muted-tag">每轮重申目标，不截断回复。思考、变量更新和生图标签不计入。</span></span>
+                <span class="st-acp-switch-wrap">
+                    <input type="checkbox" class="st-acp-switch-input" data-acp-check="body-target" ${settings.bodyTargetEnabled ? 'checked' : ''}>
+                    <span class="st-acp-switch"></span>
+                </span>
+            </label>
+            <label class="st-acp-inline-input">
+                <span>每轮新增正文目标（汉字）</span>
+                <input type="number" min="1" max="100000" step="1" class="text_pole" data-acp-input="body-target" value="${settings.bodyTarget}">
+            </label>
+        </div>
 
         <div class="st-acp-rollover-box">
             <div class="st-acp-rollover-head">
@@ -2427,6 +2462,23 @@ const bindCardEvents = (container) => {
             saveExtSettings();
             renderAllPanels({ forceConsole: true });
         });
+    });
+
+    const bodyToggle = container.querySelector('[data-acp-check="body-target"]');
+    bodyToggle?.addEventListener('change', () => {
+        getExtSettings().bodyTargetEnabled = bodyToggle.checked;
+        saveExtSettings();
+    });
+    const bodyInput = container.querySelector('[data-acp-input="body-target"]');
+    bodyInput?.addEventListener('change', () => {
+        const settings = getExtSettings();
+        if (bodyInput.value && bodyInput.checkValidity()) {
+            settings.bodyTarget = bodyInput.valueAsNumber;
+            saveExtSettings();
+        } else {
+            bodyInput.value = String(settings.bodyTarget);
+            notify('warning', '请输入 1 至 100000 之间的整数');
+        }
     });
 
     const trailingRefreshInput = container.querySelector('[data-acp-input="trailing-refresh-interval"]');

@@ -24,6 +24,7 @@ import plugin from '../server-plugin/index.mjs';
 import {
     ACP_PROMPT_TOO_LARGE_ERROR_CODE,
     computeNextConfirmedPrefix,
+    countBodyHan,
     planAcpPromptChunks,
     planAcpTurn,
     resolveTurnUsage
@@ -863,15 +864,43 @@ try {
         assert.equal(injectedTwice.length, 4);
     });
 
+    check('正文字数只统计正文汉字，排除思考、生图、状态和变量更新', () => {
+        const reply = '<thinking>示例<content>不计</content></thinking>标题'
+            + '<content>你好，<pic prompt="忽略">旅行者！ABC 123</content>'
+            + '<content>𠀀</content><UpdateVariable>变量</UpdateVariable>';
+        assert.equal(countBodyHan(reply), 6);
+        assert.equal(countBodyHan('<think>思考</think>正文<img alt="图片"><status>状态</status>'
+            + '<UpdateVariable>更新</UpdateVariable>image###图像###'), 2);
+        assert.equal(countBodyHan('普通文字，标点！'), 6);
+        assert.equal(countBodyHan('<thinking>未完成'), 0);
+    });
+
+    check('字数提醒在尾注之后、预填之前，非法目标不注入', () => {
+        const options = {
+            messages: [{ role: 'user', content: '继续' }, { role: 'assistant', content: '开头' }],
+            compatAssistantPrefill: true, tailReminderContent: '最后的尾注'
+        };
+        const prompt = bodyTarget => planAcpTurn({ ...options, bodyTarget }).promptBlocks[0].text;
+        assert.match(prompt(1500), /最后的尾注[\s\S]*1500 个汉字[\s\S]*Prefill Hint/);
+        for (const invalid of [undefined, 0, -1, 2.5, 100001, '1500']) {
+            assert.doesNotMatch(prompt(invalid), /本轮正文字数/);
+        }
+    });
+
     await checkAsync('端到端验证：开关控制尾注去重 + 前情总结注入前置并随更新自动换新 ACP 会话', async () => {
         await fs.writeFile(promptLogFile, '', 'utf8');
         let dedupFlag = false;
+        let bodyTarget = 1500;
         let currentSummary = '';
         const events = [];
         const usageEvents = [];
         const e2eFetch = createStAcpFetchInterceptor({
             originalFetch: baseFetch,
-            getSettings: () => ({ allowQuietTasks: false, defaultReasoningEffort: 'high', deduplicateTrailingNotes: dedupFlag, trailingDedupMode: dedupFlag ? 'full' : 'off', trailingRefreshInterval: 0 }),
+            getSettings: () => ({
+                allowQuietTasks: false, defaultReasoningEffort: 'high', deduplicateTrailingNotes: dedupFlag,
+                trailingDedupMode: dedupFlag ? 'full' : 'off', trailingRefreshInterval: 0,
+                bodyTargetEnabled: bodyTarget > 0, bodyTarget
+            }),
             getConversationKey: () => 'char::101::rollover-e2e',
             getRolloverSummary: () => currentSummary,
             onSessionEvent: (ev) => events.push(ev),
@@ -921,6 +950,7 @@ try {
 
         // Turn 3: 关掉 dedup 开关后立刻恢复全量发送 staticPost
         dedupFlag = false;
+        bodyTarget = 900;
         await (await e2eFetch('/api/backends/chat-completions/generate', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -944,6 +974,7 @@ try {
 
         // 模拟选项 B 归档总结后：写入前情总结 + 隐藏前面旧楼只留最近 2 楼，应自动重建干净新会话并注入前置总结
         currentSummary = '归档前情：旅人与老板娘初识并约定前往北境。';
+        bodyTarget = 0;
         dedupFlag = true;
         await (await e2eFetch('/api/backends/chat-completions/generate', {
             method: 'POST',
@@ -980,6 +1011,12 @@ try {
         assert.ok(logs[3].promptText.includes(staticPost), '新建会话首轮应重新注入完整后置规则防失忆');
         assert.equal(usageEvents.length, 4, '应将每轮 usage 事件回传前端以计算实时缓存命中率');
         assert.equal(usageEvents[0].prompt_tokens_details.cached_tokens, 60);
+        assert.deepEqual(usageEvents.map(u => u.body_target), [1500, 1500, 900, 0]);
+        for (const [i, target] of [1500, 1500, 900].entries()) {
+            assert.ok(logs[i].promptText.includes(target + ' 个汉字'));
+            assert.equal(logs[i].promptText.split('[本轮正文字数]').length, 2);
+        }
+        assert.doesNotMatch(logs[3].promptText, /本轮正文字数/);
     });
 
     console.log('\n[5] 192KB 语义分片、段落去重、Hooks 硬拦截与跨重启 session/resume');
@@ -1264,6 +1301,7 @@ try {
 
         const uFetch = createStAcpFetchInterceptor({
             originalFetch: baseFetch,
+            getSettings: () => ({ bodyTargetEnabled: true, bodyTarget: 1500 }),
             getConversationKey: () => 'char::300::usage-e2e',
             getChatLabel: () => '控制台测试对话',
             getAssistantName: () => '星澜'
@@ -1311,6 +1349,10 @@ try {
         assert.equal(usageRes.recent[0].chatLabel, '控制台测试对话');
         assert.equal(usageRes.recent[0].sessionMode, 'reused');
         assert.equal(usageRes.recent[1].sessionMode, 'fresh');
+        for (const row of usageRes.recent) {
+            assert.equal(row.bodyHan, 10);
+            assert.equal(row.bodyTarget, 1500);
+        }
 
         await fetch(`${baseUrl}/api/plugins/antigravity-acp/usage/clear`, { method: 'POST' });
         const afterClear = await (await fetch(`${baseUrl}/api/plugins/antigravity-acp/usage?period=all`)).json();

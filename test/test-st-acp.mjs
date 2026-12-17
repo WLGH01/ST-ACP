@@ -919,14 +919,14 @@ try {
     });
 
     await checkAsync('流式与非流式隐藏摘要，下一轮重建或复用时仅同步摘要', async () => {
-        for (const keep of [false, true]) {
+        for (const sessionPolicy of ['incremental', 'auto_clean', 'stateless']) {
             await fs.writeFile(promptLogFile, '', 'utf8');
             const usage = [];
             const sessions = [];
             const send = createStAcpFetchInterceptor({
                 originalFetch: baseFetch,
-                getConversationKey: () => 'summary::' + keep,
-                getSettings: () => ({ summaryEnabled: true, summaryTarget: 4, summaryKeepSession: keep,
+                getConversationKey: () => 'summary::' + sessionPolicy,
+                getSettings: () => ({ summaryEnabled: true, summaryTarget: 4, sessionPolicy, summaryKeepSession: false,
                     bodyTargetEnabled: true, bodyTarget: 1500, trailingDedupMode: 'full' }),
                 onUsageEvent: u => usage.push(u),
                 onSessionEvent: s => sessions.push(s)
@@ -944,7 +944,8 @@ try {
                 messages.push({ role: 'assistant', content: '<content>你好，旅人！欢迎来到酒馆。<pic prompt="bar"></content><UpdateVariable>变量</UpdateVariable>' },
                     { role: 'user', content: '点一杯茶' });
             }
-            assert.equal(sessions[1].reused, keep);
+            assert.equal(sessions[1].reused, sessionPolicy !== 'stateless');
+            assert.equal(sessions[1].sessionId === sessions[0].sessionId, sessionPolicy !== 'stateless');
             assert.equal(usage.length, 2);
             assert.ok(usage.every(u => u.summary_saved && u.body_han === 10));
             const log = (await fs.readFile(promptLogFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line).promptText);

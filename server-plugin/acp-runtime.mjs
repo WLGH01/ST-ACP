@@ -1556,7 +1556,6 @@ export class AcpRuntimeBridge {
         trailingRefreshInterval = 0,
         bodyTarget = 0,
         summaryTarget = 0,
-        summaryKeepSession = false,
         forceRefreshTrailing = false,
         compatAssistantPrefill = false,
         expandedToolItems = null,
@@ -1598,7 +1597,6 @@ export class AcpRuntimeBridge {
             const isAuxKey = key.startsWith('aux::');
             const target = isAuxKey ? 0 : normalizeBodyTarget(bodyTarget);
             const summarySize = isAuxKey ? 0 : summaryLimit(summaryTarget);
-            const compact = summarySize > 0 && summaryKeepSession !== true;
             const bodyOnly = !isAuxKey && (sessionPolicy === 'incremental' || summarySize > 0);
             let summaryStore = null;
             if (summarySize) {
@@ -1615,7 +1613,7 @@ export class AcpRuntimeBridge {
             const effectiveLayerProfile = !isAuxKey ? this.promptLayersStore.getEffectiveProfile(key) : null;
             const desiredCustomSysPrompt = String(effectiveLayerProfile?.systemPrompt || '').trim();
 
-            const willLikelyBeFresh = Boolean(compact || resetSession || sessionPolicy === 'stateless' || !existing?.sessionId);
+            const willLikelyBeFresh = Boolean(resetSession || sessionPolicy === 'stateless' || !existing?.sessionId);
             const tailReminder = !isAuxKey
                 ? this.promptLayersStore.resolveTailReminderForTurn(key, { isFreshSession: willLikelyBeFresh })
                 : { triggered: false, reason: '', content: '', includeFullPreset: false };
@@ -1624,7 +1622,7 @@ export class AcpRuntimeBridge {
             const buildTurnPlan = ({ prevSession = existing, forceReset = Boolean(resetSession) } = {}) => planAcpTurn({
                 messages,
                 previousSession: prevSession,
-                resetSession: compact || forceReset,
+                resetSession: forceReset,
                 sessionPolicy,
                 deduplicateTrailingNotes: Boolean(deduplicateTrailingNotes),
                 trailingDedupMode,
@@ -1639,7 +1637,6 @@ export class AcpRuntimeBridge {
             });
 
             const plan = buildTurnPlan();
-            if (compact) plan.reuseReason = 'summary_rebuild';
 
             const executeWithPlan = async (currentPlan) => {
                 let sessionId = currentPlan.sessionId;
@@ -2054,7 +2051,7 @@ export class AcpRuntimeBridge {
                     if (usage) onEvent?.({ type: 'usage', usage });
 
                     if (keepAlivePending) this.pendingKeepAlive.delete(key);
-                    if (isAuxKey || compact || sessionPolicy === 'stateless') {
+                    if (isAuxKey || sessionPolicy === 'stateless') {
                         this.sessions.delete(key);
                         if (!isAuxKey) {
                             this.promptLayersStore.commitTailReminderTurn(key, tailReminder, { isFreshSession: true });

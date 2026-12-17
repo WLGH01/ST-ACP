@@ -36,7 +36,6 @@ const DEFAULT_SETTINGS = Object.freeze({
     bodyTarget: 1500,
     summaryEnabled: false,
     summaryTarget: 300,
-    summaryKeepSession: false,
     autoRolloverEnabled: false,
     rolloverFloorInterval: 30,
     rolloverContextTokens: 300000,
@@ -126,7 +125,6 @@ const getExtSettings = () => {
     if (typeof target.allowQuietTasks !== 'boolean') target.allowQuietTasks = false;
     if (typeof target.bodyTargetEnabled !== 'boolean') target.bodyTargetEnabled = false;
     if (typeof target.summaryEnabled !== 'boolean') target.summaryEnabled = false;
-    if (typeof target.summaryKeepSession !== 'boolean') target.summaryKeepSession = false;
     if (!Number.isSafeInteger(target.summaryTarget) || target.summaryTarget < 1 || target.summaryTarget > 5000) {
         target.summaryTarget = DEFAULT_SETTINGS.summaryTarget;
     }
@@ -1668,14 +1666,7 @@ const renderConsoleSettingsTabHtml = () => {
                 <span>每轮摘要上限（独立于正文）</span>
                 <input type="number" min="1" max="5000" step="1" class="text_pole" data-acp-input="summary-target" value="${settings.summaryTarget}">
             </label>
-            <label class="st-acp-toggle-row">
-                <span class="st-acp-toggle-label"><b>保留 ACP 会话</b><span class="st-acp-muted-tag">关闭时每轮用摘要重建，可能降低缓存命中率。开启时按会话策略续聊，下一轮补发摘要，agy 仍保留原回复。</span></span>
-                <span class="st-acp-switch-wrap">
-                    <input type="checkbox" class="st-acp-switch-input" data-acp-check="summary-keep" ${settings.summaryKeepSession ? 'checked' : ''}>
-                    <span class="st-acp-switch"></span>
-                </span>
-            </label>
-            <small class="st-acp-muted-tag">摘要由同一次回复生成，单独保存在本聊天的服务端记录中。没有摘要或正文已编辑时使用正文。</small>
+            <small class="st-acp-muted-tag">开启后，同一轮额外生成摘要，不在聊天中显示。续聊时补发上轮摘要，重建时用已有摘要替代对应正文。关闭后不生成、不补发摘要。两种状态都沿用上方会话策略，复用时 agy 仍保留原回复。</small>
         </div>
 
         <div class="st-acp-rollover-box">
@@ -2496,7 +2487,7 @@ const bindCardEvents = (container) => {
         });
     });
 
-    for (const [id, key] of [['body-target', 'bodyTargetEnabled'], ['summary-enabled', 'summaryEnabled'], ['summary-keep', 'summaryKeepSession']]) {
+    for (const [id, key] of [['body-target', 'bodyTargetEnabled'], ['summary-enabled', 'summaryEnabled']]) {
         const toggle = container.querySelector(`[data-acp-check="${id}"]`);
         toggle?.addEventListener('change', () => {
             getExtSettings()[key] = toggle.checked;

@@ -10,6 +10,7 @@
 
 import { Buffer } from 'node:buffer';
 import crypto from 'node:crypto';
+import { extractStoryBody, limitSummary } from './acp-turn-summary.mjs';
 
 const DATA_URL_IMAGE_RE = /^data:(image\/[a-z0-9.+-]+);base64,([a-z0-9+/=\s]+)$/i;
 
@@ -281,13 +282,7 @@ export const normalizeBodyTarget = value =>
 
 // 先排除非正文，避免思考过程里的示例 <content> 被当成真正的正文。
 export function countBodyHan(text) {
-    const cleaned = String(text || '')
-        .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
-        .replace(/<(thinking|think|thought|cot|reasoning|UpdateVariable|statusblock|status|details|script|style|tool_call|tool_result)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '')
-        .replace(/image###[\s\S]*?###/gi, '')
-        .replace(/!\[[^\]]*\]\([^)]*\)/g, '');
-    const sections = [...cleaned.matchAll(/<content\b[^>]*>([\s\S]*?)(?:<\/content\s*>|$)/gi)];
-    const body = sections.length ? sections.map(m => m[1]).join('') : cleaned;
+    const body = extractStoryBody(text).replace(/<(tool_call|tool_result)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
     return (body.replace(/<\/?[a-z][^>]*>/gi, '').match(/\p{Unified_Ideograph}/gu) || []).length;
 }
 
@@ -299,6 +294,8 @@ export const buildAcpPromptBlocks = ({
     trailingSystemNotes = [],
     tailReminderContent = '',
     bodyTarget = 0,
+    summaryTarget = 0,
+    previousSummary = '',
     prefillText = '',
     incremental = false
 }) => {
@@ -318,6 +315,7 @@ export const buildAcpPromptBlocks = ({
         if (updatedLeadBlock) textSections.push(updatedLeadBlock);
     }
 
+    if (previousSummary) textSections.push('[上轮正文摘要]\n' + previousSummary);
     if (incremental && Array.isArray(syncedDialogueEntries) && syncedDialogueEntries.length) {
         const syncedBlock = formatSyncedDialogueBlock(syncedDialogueEntries);
         if (syncedBlock) textSections.push(syncedBlock);
@@ -404,6 +402,11 @@ export const buildAcpPromptBlocks = ({
             + '接近目标时自然收束，保留预设要求的其他区块，不输出字数统计。本条仅适用于本轮。');
     }
 
+    if (summaryTarget) {
+        textSections.push('[本轮隐藏摘要]\n在本轮正文和预设要求的全部区块完成后，最后另起一行输出 <acp_summary>摘要内容</acp_summary>。'
+            + '仅概括本轮新增正文，保留人物、关键行动、结果和未决事项，最多 ' + summaryTarget
+            + ' 字。摘要独立于正文字数，不含推演、生图、变量或其他标签。不要在其他位置复述此标记及摘要。');
+    }
     const cleanPrefill = trimNormalized(prefillText);
     if (cleanPrefill) {
         textSections.push(`[Prefill Hint]\nStart your response seamlessly following this prefill:\n${cleanPrefill}`);
@@ -1096,13 +1099,31 @@ export const planAcpTurn = ({
     trailingRefreshInterval = 0,
     tailReminderContent = '',
     bodyTarget = 0,
+    summaryTarget = 0,
+    summaryStore = null,
+    bodyOnly = sessionPolicy === 'incremental',
     forceRefreshTrailing = false,
     compatAssistantPrefill = false
 }) => {
     const parsed = splitChatMessages(messages);
     const { leadingSystem, systemPrompt, systemHash } = parsed;
     const stripped = stripTrailingAssistantPrefill(parsed.dialogueEntries, { compatAssistantPrefill });
-    const dialogueEntries = stripped.entries;
+    // 先识别预填，再处理历史。用正文做指纹，摘要只在实际发送时替换。
+    const dialogueEntries = !bodyOnly ? stripped.entries : stripped.entries.map(entry => {
+        if (entry.role !== 'assistant' || entry.hasToolCalls) return entry;
+        const text = extractStoryBody(entry.text);
+        return { ...entry, text, trimmedText: text, images: [], imageDigests: [] };
+    });
+    const getSummary = entry => {
+        if (!summaryStore || entry?.role !== 'assistant' || entry.hasToolCalls) return '';
+        return limitSummary(summaryStore.lookup(entry.text, entry.name), summaryTarget);
+    };
+    const forPrompt = entry => {
+        const summary = getSummary(entry);
+        if (!summary) return entry;
+        const text = '[正文摘要] ' + summary;
+        return { ...entry, text, trimmedText: text };
+    };
     const prefillText = stripped.prefillText;
     const trailingSystemNotes = stripped.rescuedSystemNotes.length
         ? [...stripped.rescuedSystemNotes, ...parsed.trailingSystemNotes]
@@ -1121,7 +1142,7 @@ export const planAcpTurn = ({
 
     // 统计原始完整消息体积（用于提示词查看器展示 Diff 省流比例）
     let rawInputBytes = Buffer.byteLength(systemPrompt || '', 'utf8');
-    for (const e of dialogueEntries) {
+    for (const e of stripped.entries) {
         rawInputBytes += Buffer.byteLength(e.text || '', 'utf8');
         for (const n of (e.precedingSystemNotes || [])) rawInputBytes += Buffer.byteLength(String(n || ''), 'utf8');
     }
@@ -1236,9 +1257,11 @@ export const planAcpTurn = ({
             forceRefresh: shouldForceRefresh
         });
         const promptBlocks = buildAcpPromptBlocks({
-            entries: deltaEntries,
+            entries: deltaEntries.map(forPrompt),
             incrementalLeadingNotes: filteredLeadingDelta,
-            syncedDialogueEntries,
+            syncedDialogueEntries: syncedDialogueEntries.map(forPrompt),
+            previousSummary: syncedDialogueEntries.length ? '' : getSummary(dialogueEntries[deltaSliceStart - 1]),
+            summaryTarget,
             trailingSystemNotes: incrementalTrailingNotes,
             tailReminderContent,
             bodyTarget,
@@ -1284,8 +1307,9 @@ export const planAcpTurn = ({
         ? [...leadingSystem, ...hoistedToLeading]
         : leadingSystem;
     const promptBlocks = buildAcpPromptBlocks({
-        entries: dialogueEntries,
+        entries: dialogueEntries.map(forPrompt),
         leadingSystem: effectiveLeadingSystem,
+        summaryTarget,
         trailingSystemNotes: keptAtTail,
         tailReminderContent,
         bodyTarget,

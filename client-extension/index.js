@@ -34,6 +34,9 @@ const DEFAULT_SETTINGS = Object.freeze({
     trailingRefreshInterval: 0,
     bodyTargetEnabled: false,
     bodyTarget: 1500,
+    summaryEnabled: false,
+    summaryTarget: 300,
+    summaryKeepSession: false,
     autoRolloverEnabled: false,
     rolloverFloorInterval: 30,
     rolloverContextTokens: 300000,
@@ -122,6 +125,11 @@ const getExtSettings = () => {
     const target = ctx.extensionSettings[MODULE_KEY];
     if (typeof target.allowQuietTasks !== 'boolean') target.allowQuietTasks = false;
     if (typeof target.bodyTargetEnabled !== 'boolean') target.bodyTargetEnabled = false;
+    if (typeof target.summaryEnabled !== 'boolean') target.summaryEnabled = false;
+    if (typeof target.summaryKeepSession !== 'boolean') target.summaryKeepSession = false;
+    if (!Number.isSafeInteger(target.summaryTarget) || target.summaryTarget < 1 || target.summaryTarget > 5000) {
+        target.summaryTarget = DEFAULT_SETTINGS.summaryTarget;
+    }
     if (!Number.isSafeInteger(target.bodyTarget) || target.bodyTarget < 1 || target.bodyTarget > 100000) {
         target.bodyTarget = DEFAULT_SETTINGS.bodyTarget;
     }
@@ -299,6 +307,7 @@ if (!window.__ST_ACP_FETCH_PATCHED__) {
             renderAllPanels();
         },
         onUsageEvent: (usage) => {
+            if (usage?.summary_saved === false) notify('warning', '本轮未保存隐藏摘要，下轮需要同步时会使用正文。');
             const promptTokens = Number(usage?.prompt_tokens || 0);
             const cachedTokens = Number(usage?.prompt_tokens_details?.cached_tokens || 0);
             if (promptTokens > 0) {
@@ -1648,6 +1657,29 @@ const renderConsoleSettingsTabHtml = () => {
 
         <div class="st-acp-rollover-box">
             <div class="st-acp-rollover-head">
+                <b>每轮隐藏正文总结</b>
+                <label class="st-acp-switch-wrap is-inline">
+                    <span>启用</span>
+                    <input type="checkbox" class="st-acp-switch-input" data-acp-check="summary-enabled" ${settings.summaryEnabled ? 'checked' : ''}>
+                    <span class="st-acp-switch"></span>
+                </label>
+            </div>
+            <label class="st-acp-inline-input">
+                <span>每轮摘要上限（独立于正文）</span>
+                <input type="number" min="1" max="5000" step="1" class="text_pole" data-acp-input="summary-target" value="${settings.summaryTarget}">
+            </label>
+            <label class="st-acp-toggle-row">
+                <span class="st-acp-toggle-label"><b>保留 ACP 会话</b><span class="st-acp-muted-tag">关闭时每轮用摘要重建，可能降低缓存命中率。开启时按会话策略续聊，下一轮补发摘要，agy 仍保留原回复。</span></span>
+                <span class="st-acp-switch-wrap">
+                    <input type="checkbox" class="st-acp-switch-input" data-acp-check="summary-keep" ${settings.summaryKeepSession ? 'checked' : ''}>
+                    <span class="st-acp-switch"></span>
+                </span>
+            </label>
+            <small class="st-acp-muted-tag">摘要由同一次回复生成，单独保存在本聊天的服务端记录中。没有摘要或正文已编辑时使用正文。</small>
+        </div>
+
+        <div class="st-acp-rollover-box">
+            <div class="st-acp-rollover-head">
                 <b>尾注去重（三重段落 / 排序块 / 行级 Diff）</b>
                 <span class="st-acp-rollover-stat">${dedupStatusText}</span>
             </div>
@@ -2464,22 +2496,26 @@ const bindCardEvents = (container) => {
         });
     });
 
-    const bodyToggle = container.querySelector('[data-acp-check="body-target"]');
-    bodyToggle?.addEventListener('change', () => {
-        getExtSettings().bodyTargetEnabled = bodyToggle.checked;
-        saveExtSettings();
-    });
-    const bodyInput = container.querySelector('[data-acp-input="body-target"]');
-    bodyInput?.addEventListener('change', () => {
-        const settings = getExtSettings();
-        if (bodyInput.value && bodyInput.checkValidity()) {
-            settings.bodyTarget = bodyInput.valueAsNumber;
+    for (const [id, key] of [['body-target', 'bodyTargetEnabled'], ['summary-enabled', 'summaryEnabled'], ['summary-keep', 'summaryKeepSession']]) {
+        const toggle = container.querySelector(`[data-acp-check="${id}"]`);
+        toggle?.addEventListener('change', () => {
+            getExtSettings()[key] = toggle.checked;
             saveExtSettings();
-        } else {
-            bodyInput.value = String(settings.bodyTarget);
-            notify('warning', '请输入 1 至 100000 之间的整数');
-        }
-    });
+        });
+    }
+    for (const [id, key] of [['body-target', 'bodyTarget'], ['summary-target', 'summaryTarget']]) {
+        const input = container.querySelector(`[data-acp-input="${id}"]`);
+        input?.addEventListener('change', () => {
+            const settings = getExtSettings();
+            if (input.value && input.checkValidity()) {
+                settings[key] = input.valueAsNumber;
+                saveExtSettings();
+            } else {
+                input.value = String(settings[key]);
+                notify('warning', `请输入 1 至 ${input.max} 之间的整数`);
+            }
+        });
+    }
 
     const trailingRefreshInput = container.querySelector('[data-acp-input="trailing-refresh-interval"]');
     if (trailingRefreshInput) {

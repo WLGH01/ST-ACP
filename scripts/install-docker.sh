@@ -120,6 +120,7 @@ cp -f "${REPO_ROOT}/server-plugin/package.json" "${PLUGIN_DST}/"
 cp -f "${REPO_ROOT}/server-plugin/index.mjs" "${PLUGIN_DST}/"
 cp -f "${REPO_ROOT}/server-plugin/acp-runtime.mjs" "${PLUGIN_DST}/"
 cp -f "${REPO_ROOT}/server-plugin/acp-message-adapter.mjs" "${PLUGIN_DST}/"
+cp -f "${REPO_ROOT}/server-plugin/acp-turn-summary.mjs" "${PLUGIN_DST}/"
 cp -f "${REPO_ROOT}/server-plugin/acp-usage-ledger.mjs" "${PLUGIN_DST}/"
 cp -f "${REPO_ROOT}/server-plugin/acp-prompt-layers.mjs" "${PLUGIN_DST}/"
 

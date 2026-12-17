@@ -15,6 +15,7 @@ import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { createSummaryFilter, extractStoryBody, limitSummary, openSummaryStore, summaryLimit } from './acp-turn-summary.mjs';
 import {
     ACP_PROMPT_TOO_LARGE_ERROR_CODE,
     computeNextConfirmedPrefix,
@@ -1554,6 +1555,8 @@ export class AcpRuntimeBridge {
         trailingDedupMode = '',
         trailingRefreshInterval = 0,
         bodyTarget = 0,
+        summaryTarget = 0,
+        summaryKeepSession = false,
         forceRefreshTrailing = false,
         compatAssistantPrefill = false,
         expandedToolItems = null,
@@ -1594,6 +1597,17 @@ export class AcpRuntimeBridge {
             // 同步三层提示词（AGENTS.md / systemPrompt / 尾部提醒）与只读工具提示词库
             const isAuxKey = key.startsWith('aux::');
             const target = isAuxKey ? 0 : normalizeBodyTarget(bodyTarget);
+            const summarySize = isAuxKey ? 0 : summaryLimit(summaryTarget);
+            const compact = summarySize > 0 && summaryKeepSession !== true;
+            const bodyOnly = !isAuxKey && (sessionPolicy === 'incremental' || summarySize > 0);
+            let summaryStore = null;
+            if (summarySize) {
+                try {
+                    summaryStore = await openSummaryStore(this.dataDir, key);
+                } catch {
+                    this.recordDiagnostic('warn', 'turn', '无法读取本聊天的摘要，已回退到正文');
+                }
+            }
             const layerSync = !isAuxKey
                 ? await this.promptLayersStore.syncWorkspace(this.workspaceDir, key, { expandedToolItems })
                 : { changed: false, toolGuardrailMode: 'none', hasTools: false, systemPromptAppend: '', allowedReadDirs: [] };
@@ -1601,7 +1615,7 @@ export class AcpRuntimeBridge {
             const effectiveLayerProfile = !isAuxKey ? this.promptLayersStore.getEffectiveProfile(key) : null;
             const desiredCustomSysPrompt = String(effectiveLayerProfile?.systemPrompt || '').trim();
 
-            const willLikelyBeFresh = Boolean(resetSession || sessionPolicy === 'stateless' || !existing?.sessionId);
+            const willLikelyBeFresh = Boolean(compact || resetSession || sessionPolicy === 'stateless' || !existing?.sessionId);
             const tailReminder = !isAuxKey
                 ? this.promptLayersStore.resolveTailReminderForTurn(key, { isFreshSession: willLikelyBeFresh })
                 : { triggered: false, reason: '', content: '', includeFullPreset: false };
@@ -1610,18 +1624,22 @@ export class AcpRuntimeBridge {
             const buildTurnPlan = ({ prevSession = existing, forceReset = Boolean(resetSession) } = {}) => planAcpTurn({
                 messages,
                 previousSession: prevSession,
-                resetSession: forceReset,
+                resetSession: compact || forceReset,
                 sessionPolicy,
                 deduplicateTrailingNotes: Boolean(deduplicateTrailingNotes),
                 trailingDedupMode,
                 trailingRefreshInterval,
                 tailReminderContent: tailReminder.content,
                 bodyTarget: target,
+                bodyOnly,
+                summaryTarget: summarySize,
+                summaryStore,
                 forceRefreshTrailing: Boolean(forceRefreshTrailing || tailReminder.includeFullPreset || keepAlivePending),
                 compatAssistantPrefill: Boolean(compatAssistantPrefill)
             });
 
             const plan = buildTurnPlan();
+            if (compact) plan.reuseReason = 'summary_rebuild';
 
             const executeWithPlan = async (currentPlan) => {
                 let sessionId = currentPlan.sessionId;
@@ -1799,6 +1817,12 @@ export class AcpRuntimeBridge {
                 });
 
                 let fullText = '';
+                const summaryFilter = createSummaryFilter();
+                const emitVisible = text => {
+                    if (!text) return;
+                    fullText += text;
+                    onEvent?.({ type: 'text', text });
+                };
                 let fullReasoning = '';
                 let softErrorText = '';
                 let lastContextUsage = null;
@@ -1859,8 +1883,7 @@ export class AcpRuntimeBridge {
                                     return;
                                 }
                                 if (turnRecord.suppressOutput) return;
-                                fullText += text;
-                                onEvent?.({ type: 'text', text });
+                                emitVisible(isAuxKey ? text : summaryFilter.push(text));
                             }
                         } else if (kind === 'agent_thought_chunk') {
                             if (turnRecord.suppressOutput) return;
@@ -1998,6 +2021,20 @@ export class AcpRuntimeBridge {
                     }
 
                     const stopReason = String(promptResult?.stopReason || 'end_turn');
+                    const filtered = summaryFilter.finish();
+                    emitVisible(filtered.text);
+                    const summary = summarySize ? limitSummary(filtered.summary, summarySize) : '';
+                    let summarySaved = false;
+                    if (summarySize && summaryStore && summary && extractStoryBody(fullText)) {
+                        try {
+                            await summaryStore.save(fullText, assistantName, summary);
+                            summarySaved = true;
+                        } catch {
+                            this.recordDiagnostic('warn', 'turn', '摘要保存失败，下轮将使用正文');
+                        }
+                    } else if (summarySize && !summary) {
+                        this.recordDiagnostic('warn', 'turn', '未收到完整摘要，下轮将使用正文');
+                    }
                     const usage = resolveTurnUsage({
                         rawUsage: promptResult?.usage,
                         sessionReused,
@@ -2006,17 +2043,18 @@ export class AcpRuntimeBridge {
                         sessionSystemPrompt: currentPlan.sessionSystemPrompt,
                         promptBlocks: currentPlan.promptBlocks,
                         prefixEntries: currentPlan.dialogueEntries.slice(0, confirmedPrefixCountForEstimate),
-                        outputText: fullText,
+                        outputText: fullText + filtered.summary,
                         reasoningText: fullReasoning
                     });
                     if (usage && !isAuxKey) {
                         usage.body_han = countBodyHan(fullText);
                         usage.body_target = target;
+                        if (summarySize) usage.summary_saved = summarySaved;
                     }
                     if (usage) onEvent?.({ type: 'usage', usage });
 
                     if (keepAlivePending) this.pendingKeepAlive.delete(key);
-                    if (isAuxKey || sessionPolicy === 'stateless') {
+                    if (isAuxKey || compact || sessionPolicy === 'stateless') {
                         this.sessions.delete(key);
                         if (!isAuxKey) {
                             this.promptLayersStore.commitTailReminderTurn(key, tailReminder, { isFreshSession: true });
@@ -2026,7 +2064,7 @@ export class AcpRuntimeBridge {
                     } else {
                         const nextPrefix = computeNextConfirmedPrefix({
                             dialogueEntries: currentPlan.dialogueEntries,
-                            assistantText: fullText,
+                            assistantText: bodyOnly ? extractStoryBody(fullText) : fullText,
                             assistantName
                         });
                         sessionEntry.historyNotes = nextPrefix.historyNotes;

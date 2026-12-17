@@ -339,10 +339,7 @@ export const adaptAcpSseToStStream = (acpResponse, { model = '', turnId = '', si
                     return;
                 }
                 if (eventName === 'usage') {
-                    if (payload.usage) {
-                        lastUsage = payload.usage;
-                        onUsage?.(payload.usage);
-                    }
+                    if (payload.usage) lastUsage = payload.usage;
                     return;
                 }
                 if (eventName === 'context_usage') {
@@ -353,10 +350,8 @@ export const adaptAcpSseToStStream = (acpResponse, { model = '', turnId = '', si
                     return;
                 }
                 if (eventName === 'done') {
-                    if (payload.usage) {
-                        lastUsage = payload.usage;
-                        onUsage?.(payload.usage);
-                    }
+                    if (payload.usage) lastUsage = payload.usage;
+                    if (lastUsage) onUsage?.(lastUsage);
                     if (payload.modelId) activeModel = String(payload.modelId);
                     enqueueChunk({
                         id: `acp-${turnId}`,
@@ -587,6 +582,8 @@ export const createStAcpFetchInterceptor = ({
                     model: String(payload.model || ''),
                     messages: finalMessages,
                     bodyTarget: !isQuiet && !isTest && settings.bodyTargetEnabled === true ? settings.bodyTarget : 0,
+                    summaryTarget: !isQuiet && !isTest && settings.summaryEnabled === true ? settings.summaryTarget : 0,
+                    summaryKeepSession: settings.summaryKeepSession === true,
                     reasoningEffort,
                     assistantName,
                     chatLabel,

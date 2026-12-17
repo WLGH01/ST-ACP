@@ -21,6 +21,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import plugin from '../server-plugin/index.mjs';
+import { createSummaryFilter, extractStoryBody, limitSummary, openSummaryStore } from '../server-plugin/acp-turn-summary.mjs';
 import {
     ACP_PROMPT_TOO_LARGE_ERROR_CODE,
     computeNextConfirmedPrefix,
@@ -296,6 +297,11 @@ rl.on('line', (line) => {
         send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { text: '分析角色设定...' } } } });
         send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { text: '你好，旅人！' } } } });
         send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { text: '欢迎来到酒馆。' } } } });
+        if (promptText.includes('[本轮隐藏摘要]')) {
+            for (const text of ['<acp_', 'summary>旅人抵达酒店', '</acp_sum', 'mary>']) {
+                send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { text } } } });
+            }
+        }
         return send({
             jsonrpc: '2.0',
             id: msg.id,
@@ -862,6 +868,92 @@ try {
         // 幂等防重复注入
         const injectedTwice = injectRolloverSummaryIntoMessages(injected, '前情汇总：初遇星澜');
         assert.equal(injectedTwice.length, 4);
+    });
+
+    check('常规增量只按正文比对和同步，保留用户、预设、最新世界书', () => {
+        const u = { role: 'user', content: '出门' };
+        const a = { role: 'assistant', content: '<thinking>旧推演</thinking><content>上路<pic prompt="road"></content><UpdateVariable>旧变量</UpdateVariable>' };
+        const next = { role: 'user', content: '向北' };
+        const rule = { role: 'system', content: '当前规则' };
+        const first = planAcpTurn({ messages: [u] });
+        const previousSession = { sessionId: 'story', systemHash: first.systemHash,
+            ...computeNextConfirmedPrefix({ dialogueEntries: first.dialogueEntries, assistantText: '上路' }) };
+        const reuse = planAcpTurn({ messages: [u, a, next, rule], previousSession });
+        assert.equal(reuse.mode, 'reuse');
+        assert.match(reuse.promptBlocks[0].text, /向北[\s\S]*当前规则/);
+        assert.doesNotMatch(reuse.promptBlocks[0].text, /上路|旧推演|旧变量|road/);
+        const edited = { ...a, content: a.content.replace('上路', '走进森林') };
+        for (const prev of [previousSession, null]) {
+            const plan = planAcpTurn({ messages: [u, edited, next, rule], previousSession: prev });
+            assert.match(plan.promptBlocks[0].text, /走进森林/);
+            assert.doesNotMatch(plan.promptBlocks[0].text, /旧推演|旧变量|road/);
+        }
+        assert.equal(extractStoryBody('<推演>推演</推演>保留<img data-pic-gen="xxx"><UpdateVariable>变量</UpdateVariable>'), '保留');
+        assert.equal(extractStoryBody('正文<StatusPlaceHolder/>image###xxx###'), '正文');
+    });
+
+    check('隐藏摘要跨任意分片、未闭合和超长时都不泄漏', () => {
+        const raw = '正文<acp_summary>旅人抵达酒店</acp_summary>';
+        for (let i = 0; i <= raw.length; i++) {
+            const filter = createSummaryFilter();
+            const visible = filter.push(raw.slice(0, i)) + filter.push(raw.slice(i));
+            const tail = filter.finish();
+            assert.equal(visible + tail.text, '正文');
+            assert.equal(limitSummary(tail.summary, 4), '旅人抵达');
+        }
+        const filter = createSummaryFilter();
+        assert.equal(filter.push('正常<content>段落</content><acp_summary>不完整'), '正常<content>段落</content>');
+        assert.deepEqual(filter.finish(), { text: '', summary: '' });
+    });
+
+    await checkAsync('摘要持久化按聊天和正文隔离，编辑后回退，不写入原文', async () => {
+        const store = await openSummaryStore(tmpDir, 'chat-1');
+        await store.save('<content>旅人来到森林</content>', '', '抵达');
+        const again = await openSummaryStore(tmpDir, 'chat-1');
+        assert.equal(again.lookup('旅人来到森林<img src="a">'), '抵达');
+        assert.equal(again.lookup('旅人离开森林'), '');
+        assert.equal((await openSummaryStore(tmpDir, 'chat-2')).lookup('旅人来到森林'), '');
+        const dir = path.join(tmpDir, 'turn-summaries');
+        const files = await fs.readdir(dir);
+        assert.doesNotMatch(await fs.readFile(path.join(dir, files[0]), 'utf8'), /旅人来到森林/);
+    });
+
+    await checkAsync('流式与非流式隐藏摘要，下一轮重建或复用时仅同步摘要', async () => {
+        for (const keep of [false, true]) {
+            await fs.writeFile(promptLogFile, '', 'utf8');
+            const usage = [];
+            const sessions = [];
+            const send = createStAcpFetchInterceptor({
+                originalFetch: baseFetch,
+                getConversationKey: () => 'summary::' + keep,
+                getSettings: () => ({ summaryEnabled: true, summaryTarget: 4, summaryKeepSession: keep,
+                    bodyTargetEnabled: true, bodyTarget: 1500, trailingDedupMode: 'full' }),
+                onUsageEvent: u => usage.push(u),
+                onSessionEvent: s => sessions.push(s)
+            });
+            const messages = [{ role: 'user', content: '进门' }];
+            for (const stream of [true, false]) {
+                const result = await send('/api/backends/chat-completions/generate', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ chat_completion_source: 'custom', custom_url: ACP_SENTINEL_URL,
+                        model: 'gemini-4-neon-high', stream, messages })
+                });
+                const out = await result.text();
+                assert.match(out, /欢迎来到酒馆/);
+                assert.doesNotMatch(out, /acp_summary|旅人抵达/);
+                messages.push({ role: 'assistant', content: '<content>你好，旅人！欢迎来到酒馆。<pic prompt="bar"></content><UpdateVariable>变量</UpdateVariable>' },
+                    { role: 'user', content: '点一杯茶' });
+            }
+            assert.equal(sessions[1].reused, keep);
+            assert.equal(usage.length, 2);
+            assert.ok(usage.every(u => u.summary_saved && u.body_han === 10));
+            const log = (await fs.readFile(promptLogFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line).promptText);
+            assert.equal(log.length, 2);
+            assert.match(log[1], /旅人抵达/);
+            assert.match(log[1], /1500 个汉字/);
+            assert.match(log[1], /最多 4 字/);
+            assert.doesNotMatch(log[1], /旅人抵达酒店|欢迎来到酒馆|<pic|UpdateVariable/);
+        }
     });
 
     check('正文字数只统计正文汉字，排除思考、生图、状态和变量更新', () => {

@@ -10,7 +10,7 @@
 
 import { Buffer } from 'node:buffer';
 import crypto from 'node:crypto';
-import { extractStoryBody, limitSummary } from './acp-turn-summary.mjs';
+import { extractStoryBody } from './acp-turn-summary.mjs';
 
 const DATA_URL_IMAGE_RE = /^data:(image\/[a-z0-9.+-]+);base64,([a-z0-9+/=\s]+)$/i;
 
@@ -294,8 +294,6 @@ export const buildAcpPromptBlocks = ({
     trailingSystemNotes = [],
     tailReminderContent = '',
     bodyTarget = 0,
-    summaryTarget = 0,
-    previousSummary = '',
     prefillText = '',
     incremental = false
 }) => {
@@ -315,7 +313,6 @@ export const buildAcpPromptBlocks = ({
         if (updatedLeadBlock) textSections.push(updatedLeadBlock);
     }
 
-    if (previousSummary) textSections.push('[上轮正文摘要]\n' + previousSummary);
     if (incremental && Array.isArray(syncedDialogueEntries) && syncedDialogueEntries.length) {
         const syncedBlock = formatSyncedDialogueBlock(syncedDialogueEntries);
         if (syncedBlock) textSections.push(syncedBlock);
@@ -402,11 +399,6 @@ export const buildAcpPromptBlocks = ({
             + '接近目标时自然收束，保留预设要求的其他区块，不输出字数统计。本条仅适用于本轮。');
     }
 
-    if (summaryTarget) {
-        textSections.push('[本轮隐藏摘要]\n在本轮正文和预设要求的全部区块完成后，最后另起一行输出 <acp_summary>摘要内容</acp_summary>。'
-            + '仅概括本轮新增正文，保留人物、关键行动、结果和未决事项，最多 ' + summaryTarget
-            + ' 字。摘要独立于正文字数，不含推演、生图、变量或其他标签。不要在其他位置复述此标记及摘要。');
-    }
     const cleanPrefill = trimNormalized(prefillText);
     if (cleanPrefill) {
         textSections.push(`[Prefill Hint]\nStart your response seamlessly following this prefill:\n${cleanPrefill}`);
@@ -1099,8 +1091,6 @@ export const planAcpTurn = ({
     trailingRefreshInterval = 0,
     tailReminderContent = '',
     bodyTarget = 0,
-    summaryTarget = 0,
-    summaryStore = null,
     bodyOnly = sessionPolicy === 'incremental',
     forceRefreshTrailing = false,
     compatAssistantPrefill = false
@@ -1108,22 +1098,12 @@ export const planAcpTurn = ({
     const parsed = splitChatMessages(messages);
     const { leadingSystem, systemPrompt, systemHash } = parsed;
     const stripped = stripTrailingAssistantPrefill(parsed.dialogueEntries, { compatAssistantPrefill });
-    // 先识别预填，再处理历史。用正文做指纹，摘要只在实际发送时替换。
+    // 先识别预填，再处理历史。用正文做指纹，避免附加区块变化导致重复同步。
     const dialogueEntries = !bodyOnly ? stripped.entries : stripped.entries.map(entry => {
         if (entry.role !== 'assistant' || entry.hasToolCalls) return entry;
         const text = extractStoryBody(entry.text);
         return { ...entry, text, trimmedText: text, images: [], imageDigests: [] };
     });
-    const getSummary = entry => {
-        if (!summaryStore || entry?.role !== 'assistant' || entry.hasToolCalls) return '';
-        return limitSummary(summaryStore.lookup(entry.text, entry.name), summaryTarget);
-    };
-    const forPrompt = entry => {
-        const summary = getSummary(entry);
-        if (!summary) return entry;
-        const text = '[正文摘要] ' + summary;
-        return { ...entry, text, trimmedText: text };
-    };
     const prefillText = stripped.prefillText;
     const trailingSystemNotes = stripped.rescuedSystemNotes.length
         ? [...stripped.rescuedSystemNotes, ...parsed.trailingSystemNotes]
@@ -1257,11 +1237,9 @@ export const planAcpTurn = ({
             forceRefresh: shouldForceRefresh
         });
         const promptBlocks = buildAcpPromptBlocks({
-            entries: deltaEntries.map(forPrompt),
+            entries: deltaEntries,
             incrementalLeadingNotes: filteredLeadingDelta,
-            syncedDialogueEntries: syncedDialogueEntries.map(forPrompt),
-            previousSummary: syncedDialogueEntries.length ? '' : getSummary(dialogueEntries[deltaSliceStart - 1]),
-            summaryTarget,
+            syncedDialogueEntries,
             trailingSystemNotes: incrementalTrailingNotes,
             tailReminderContent,
             bodyTarget,
@@ -1307,9 +1285,8 @@ export const planAcpTurn = ({
         ? [...leadingSystem, ...hoistedToLeading]
         : leadingSystem;
     const promptBlocks = buildAcpPromptBlocks({
-        entries: dialogueEntries.map(forPrompt),
+        entries: dialogueEntries,
         leadingSystem: effectiveLeadingSystem,
-        summaryTarget,
         trailingSystemNotes: keptAtTail,
         tailReminderContent,
         bodyTarget,

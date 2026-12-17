@@ -34,8 +34,6 @@ const DEFAULT_SETTINGS = Object.freeze({
     trailingRefreshInterval: 0,
     bodyTargetEnabled: false,
     bodyTarget: 1500,
-    summaryEnabled: false,
-    summaryTarget: 300,
     autoRolloverEnabled: false,
     rolloverFloorInterval: 30,
     rolloverContextTokens: 300000,
@@ -124,10 +122,6 @@ const getExtSettings = () => {
     const target = ctx.extensionSettings[MODULE_KEY];
     if (typeof target.allowQuietTasks !== 'boolean') target.allowQuietTasks = false;
     if (typeof target.bodyTargetEnabled !== 'boolean') target.bodyTargetEnabled = false;
-    if (typeof target.summaryEnabled !== 'boolean') target.summaryEnabled = false;
-    if (!Number.isSafeInteger(target.summaryTarget) || target.summaryTarget < 1 || target.summaryTarget > 5000) {
-        target.summaryTarget = DEFAULT_SETTINGS.summaryTarget;
-    }
     if (!Number.isSafeInteger(target.bodyTarget) || target.bodyTarget < 1 || target.bodyTarget > 100000) {
         target.bodyTarget = DEFAULT_SETTINGS.bodyTarget;
     }
@@ -305,7 +299,6 @@ if (!window.__ST_ACP_FETCH_PATCHED__) {
             renderAllPanels();
         },
         onUsageEvent: (usage) => {
-            if (usage?.summary_saved === false) notify('warning', '本轮未保存隐藏摘要，下轮需要同步时会使用正文。');
             const promptTokens = Number(usage?.prompt_tokens || 0);
             const cachedTokens = Number(usage?.prompt_tokens_details?.cached_tokens || 0);
             if (promptTokens > 0) {
@@ -1655,22 +1648,6 @@ const renderConsoleSettingsTabHtml = () => {
 
         <div class="st-acp-rollover-box">
             <div class="st-acp-rollover-head">
-                <b>每轮隐藏正文总结</b>
-                <label class="st-acp-switch-wrap is-inline">
-                    <span>启用</span>
-                    <input type="checkbox" class="st-acp-switch-input" data-acp-check="summary-enabled" ${settings.summaryEnabled ? 'checked' : ''}>
-                    <span class="st-acp-switch"></span>
-                </label>
-            </div>
-            <label class="st-acp-inline-input">
-                <span>每轮摘要上限（独立于正文）</span>
-                <input type="number" min="1" max="5000" step="1" class="text_pole" data-acp-input="summary-target" value="${settings.summaryTarget}">
-            </label>
-            <small class="st-acp-muted-tag">开启后，同一轮额外生成摘要，不在聊天中显示。续聊时补发上轮摘要，重建时用已有摘要替代对应正文。关闭后不生成、不补发摘要。两种状态都沿用上方会话策略，复用时 agy 仍保留原回复。</small>
-        </div>
-
-        <div class="st-acp-rollover-box">
-            <div class="st-acp-rollover-head">
                 <b>尾注去重（三重段落 / 排序块 / 行级 Diff）</b>
                 <span class="st-acp-rollover-stat">${dedupStatusText}</span>
             </div>
@@ -2487,26 +2464,22 @@ const bindCardEvents = (container) => {
         });
     });
 
-    for (const [id, key] of [['body-target', 'bodyTargetEnabled'], ['summary-enabled', 'summaryEnabled']]) {
-        const toggle = container.querySelector(`[data-acp-check="${id}"]`);
-        toggle?.addEventListener('change', () => {
-            getExtSettings()[key] = toggle.checked;
+    const bodyToggle = container.querySelector('[data-acp-check="body-target"]');
+    bodyToggle?.addEventListener('change', () => {
+        getExtSettings().bodyTargetEnabled = bodyToggle.checked;
+        saveExtSettings();
+    });
+    const bodyInput = container.querySelector('[data-acp-input="body-target"]');
+    bodyInput?.addEventListener('change', () => {
+        const settings = getExtSettings();
+        if (bodyInput.value && bodyInput.checkValidity()) {
+            settings.bodyTarget = bodyInput.valueAsNumber;
             saveExtSettings();
-        });
-    }
-    for (const [id, key] of [['body-target', 'bodyTarget'], ['summary-target', 'summaryTarget']]) {
-        const input = container.querySelector(`[data-acp-input="${id}"]`);
-        input?.addEventListener('change', () => {
-            const settings = getExtSettings();
-            if (input.value && input.checkValidity()) {
-                settings[key] = input.valueAsNumber;
-                saveExtSettings();
-            } else {
-                input.value = String(settings[key]);
-                notify('warning', `请输入 1 至 ${input.max} 之间的整数`);
-            }
-        });
-    }
+        } else {
+            bodyInput.value = String(settings.bodyTarget);
+            notify('warning', '请输入 1 至 100000 之间的整数');
+        }
+    });
 
     const trailingRefreshInput = container.querySelector('[data-acp-input="trailing-refresh-interval"]');
     if (trailingRefreshInput) {

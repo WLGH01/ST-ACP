@@ -15,7 +15,7 @@ import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { createSummaryFilter, extractStoryBody, limitSummary, openSummaryStore, summaryLimit } from './acp-turn-summary.mjs';
+import { createSummaryFilter, extractStoryBody } from './acp-turn-summary.mjs';
 import {
     ACP_PROMPT_TOO_LARGE_ERROR_CODE,
     computeNextConfirmedPrefix,
@@ -1555,7 +1555,6 @@ export class AcpRuntimeBridge {
         trailingDedupMode = '',
         trailingRefreshInterval = 0,
         bodyTarget = 0,
-        summaryTarget = 0,
         forceRefreshTrailing = false,
         compatAssistantPrefill = false,
         expandedToolItems = null,
@@ -1596,16 +1595,7 @@ export class AcpRuntimeBridge {
             // 同步三层提示词（AGENTS.md / systemPrompt / 尾部提醒）与只读工具提示词库
             const isAuxKey = key.startsWith('aux::');
             const target = isAuxKey ? 0 : normalizeBodyTarget(bodyTarget);
-            const summarySize = isAuxKey ? 0 : summaryLimit(summaryTarget);
-            const bodyOnly = !isAuxKey && (sessionPolicy === 'incremental' || summarySize > 0);
-            let summaryStore = null;
-            if (summarySize) {
-                try {
-                    summaryStore = await openSummaryStore(this.dataDir, key);
-                } catch {
-                    this.recordDiagnostic('warn', 'turn', '无法读取本聊天的摘要，已回退到正文');
-                }
-            }
+            const bodyOnly = !isAuxKey && sessionPolicy === 'incremental';
             const layerSync = !isAuxKey
                 ? await this.promptLayersStore.syncWorkspace(this.workspaceDir, key, { expandedToolItems })
                 : { changed: false, toolGuardrailMode: 'none', hasTools: false, systemPromptAppend: '', allowedReadDirs: [] };
@@ -1630,8 +1620,6 @@ export class AcpRuntimeBridge {
                 tailReminderContent: tailReminder.content,
                 bodyTarget: target,
                 bodyOnly,
-                summaryTarget: summarySize,
-                summaryStore,
                 forceRefreshTrailing: Boolean(forceRefreshTrailing || tailReminder.includeFullPreset || keepAlivePending),
                 compatAssistantPrefill: Boolean(compatAssistantPrefill)
             });
@@ -2018,20 +2006,7 @@ export class AcpRuntimeBridge {
                     }
 
                     const stopReason = String(promptResult?.stopReason || 'end_turn');
-                    const filtered = summaryFilter.finish();
-                    emitVisible(filtered.text);
-                    const summary = summarySize ? limitSummary(filtered.summary, summarySize) : '';
-                    let summarySaved = false;
-                    if (summarySize && summaryStore && summary && extractStoryBody(fullText)) {
-                        try {
-                            await summaryStore.save(fullText, assistantName, summary);
-                            summarySaved = true;
-                        } catch {
-                            this.recordDiagnostic('warn', 'turn', '摘要保存失败，下轮将使用正文');
-                        }
-                    } else if (summarySize && !summary) {
-                        this.recordDiagnostic('warn', 'turn', '未收到完整摘要，下轮将使用正文');
-                    }
+                    emitVisible(summaryFilter.finish());
                     const usage = resolveTurnUsage({
                         rawUsage: promptResult?.usage,
                         sessionReused,
@@ -2040,13 +2015,12 @@ export class AcpRuntimeBridge {
                         sessionSystemPrompt: currentPlan.sessionSystemPrompt,
                         promptBlocks: currentPlan.promptBlocks,
                         prefixEntries: currentPlan.dialogueEntries.slice(0, confirmedPrefixCountForEstimate),
-                        outputText: fullText + filtered.summary,
+                        outputText: fullText,
                         reasoningText: fullReasoning
                     });
                     if (usage && !isAuxKey) {
                         usage.body_han = countBodyHan(fullText);
                         usage.body_target = target;
-                        if (summarySize) usage.summary_saved = summarySaved;
                     }
                     if (usage) onEvent?.({ type: 'usage', usage });
 

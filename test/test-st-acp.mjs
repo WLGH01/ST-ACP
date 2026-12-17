@@ -21,7 +21,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import plugin from '../server-plugin/index.mjs';
-import { createSummaryFilter, extractStoryBody, limitSummary, openSummaryStore } from '../server-plugin/acp-turn-summary.mjs';
+import { createSummaryFilter, extractStoryBody } from '../server-plugin/acp-turn-summary.mjs';
 import {
     ACP_PROMPT_TOO_LARGE_ERROR_CODE,
     computeNextConfirmedPrefix,
@@ -297,11 +297,6 @@ rl.on('line', (line) => {
         send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { text: '分析角色设定...' } } } });
         send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { text: '你好，旅人！' } } } });
         send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { text: '欢迎来到酒馆。' } } } });
-        if (promptText.includes('[本轮隐藏摘要]')) {
-            for (const text of ['<acp_', 'summary>旅人抵达酒店', '</acp_sum', 'mary>']) {
-                send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { text } } } });
-            }
-        }
         return send({
             jsonrpc: '2.0',
             id: msg.id,
@@ -892,33 +887,20 @@ try {
         assert.equal(extractStoryBody('正文<StatusPlaceHolder/>image###xxx###'), '正文');
     });
 
-    check('隐藏摘要跨任意分片、未闭合和超长时都不泄漏', () => {
+    check('旧会话残留的摘要标记跨分片或未闭合时不显示', () => {
         const raw = '正文<acp_summary>旅人抵达酒店</acp_summary>';
         for (let i = 0; i <= raw.length; i++) {
             const filter = createSummaryFilter();
             const visible = filter.push(raw.slice(0, i)) + filter.push(raw.slice(i));
             const tail = filter.finish();
-            assert.equal(visible + tail.text, '正文');
-            assert.equal(limitSummary(tail.summary, 4), '旅人抵达');
+            assert.equal(visible + tail, '正文');
         }
         const filter = createSummaryFilter();
         assert.equal(filter.push('正常<content>段落</content><acp_summary>不完整'), '正常<content>段落</content>');
-        assert.deepEqual(filter.finish(), { text: '', summary: '' });
+        assert.equal(filter.finish(), '');
     });
 
-    await checkAsync('摘要持久化按聊天和正文隔离，编辑后回退，不写入原文', async () => {
-        const store = await openSummaryStore(tmpDir, 'chat-1');
-        await store.save('<content>旅人来到森林</content>', '', '抵达');
-        const again = await openSummaryStore(tmpDir, 'chat-1');
-        assert.equal(again.lookup('旅人来到森林<img src="a">'), '抵达');
-        assert.equal(again.lookup('旅人离开森林'), '');
-        assert.equal((await openSummaryStore(tmpDir, 'chat-2')).lookup('旅人来到森林'), '');
-        const dir = path.join(tmpDir, 'turn-summaries');
-        const files = await fs.readdir(dir);
-        assert.doesNotMatch(await fs.readFile(path.join(dir, files[0]), 'utf8'), /旅人来到森林/);
-    });
-
-    await checkAsync('流式与非流式隐藏摘要，下一轮重建或复用时仅同步摘要', async () => {
+    await checkAsync('旧版隐藏总结设置不再注入摘要或改变会话复用', async () => {
         for (const sessionPolicy of ['incremental', 'auto_clean', 'stateless']) {
             await fs.writeFile(promptLogFile, '', 'utf8');
             const usage = [];
@@ -947,13 +929,13 @@ try {
             assert.equal(sessions[1].reused, sessionPolicy !== 'stateless');
             assert.equal(sessions[1].sessionId === sessions[0].sessionId, sessionPolicy !== 'stateless');
             assert.equal(usage.length, 2);
-            assert.ok(usage.every(u => u.summary_saved && u.body_han === 10));
+            assert.ok(usage.every(u => !('summary_saved' in u) && u.body_han === 10));
             const log = (await fs.readFile(promptLogFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line).promptText);
             assert.equal(log.length, 2);
-            assert.match(log[1], /旅人抵达/);
+            for (const text of log) assert.doesNotMatch(text, /acp_summary|本轮隐藏摘要|正文摘要/);
             assert.match(log[1], /1500 个汉字/);
-            assert.match(log[1], /最多 4 字/);
-            assert.doesNotMatch(log[1], /旅人抵达酒店|欢迎来到酒馆|<pic|UpdateVariable/);
+            if (sessionPolicy === 'stateless') assert.match(log[1], /欢迎来到酒馆/);
+            else assert.doesNotMatch(log[1], /欢迎来到酒馆|<pic|UpdateVariable/);
         }
     });
 

@@ -400,6 +400,14 @@ export async function init(router, options = {}) {
         }
     });
 
+    router.post('/sessions/keep-alive', (req, res) => {
+        try {
+            res.json(getBridge(req).setKeepAlive(req.body?.conversationKey, req.body?.enabled === true));
+        } catch (error) {
+            res.status(400).json({ ok: false, error: sanitizeLogText(error.message) });
+        }
+    });
+
     router.post('/prompt-layers/tail-next', async (req, res) => {
         try {
             const bridge = getBridge(req);

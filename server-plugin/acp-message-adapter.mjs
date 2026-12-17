@@ -199,6 +199,7 @@ export const splitChatMessages = (messages = []) => {
         dialogueEntries.push({
             role,
             name,
+            hasToolCalls: role === 'assistant' && Array.isArray(raw.tool_calls) && raw.tool_calls.length > 0,
             text: normalizeLineEndings(text),
             trimmedText: trimmed,
             images,
@@ -507,7 +508,7 @@ export const resolveTrailingDedupPolicy = ({
     const parsedRefresh = Math.floor(Number(trailingRefreshInterval) || 0);
     const refreshInterval = mode === 'off'
         ? 0
-        : (parsedRefresh > 0 ? Math.max(2, Math.min(50, parsedRefresh)) : 0);
+        : (parsedRefresh > 0 ? Math.min(50, parsedRefresh) : 0);
     return { mode, refreshInterval };
 };
 
@@ -1031,6 +1032,7 @@ const stripTrailingAssistantPrefill = (dialogueEntries, { compatAssistantPrefill
     if (
         last?.role === 'assistant'
         && prev?.role === 'user'
+        && !last.name && !last.hasToolCalls
         && last.trimmedText
         && last.trimmedText.length <= 1500
         && !last.images?.length
@@ -1042,6 +1044,22 @@ const stripTrailingAssistantPrefill = (dialogueEntries, { compatAssistantPrefill
         };
     }
     return { entries: dialogueEntries, prefillText: '', rescuedSystemNotes: [] };
+};
+
+// 单独校验历史注记，防止宽松匹配和滑窗逻辑复用已经失效的设定。
+const historyNotes = (entries) => entries.flatMap((entry, index) =>
+    (entry.precedingSystemNotes || []).map(note => ({ index, hash: sha256(note) })));
+
+const historyNotesMatch = (entries, previous, strict) => {
+    const old = previous.historyNotes;
+    if (!Array.isArray(old)) return true;
+    const current = historyNotes(entries);
+    const prefixCount = current.filter(note => note.index < previous.confirmedPrefixCount).length;
+    // 酒馆允许首次触发的世界书注记通过增量通道补发。
+    if (!strict && !old.length) return true;
+    if (prefixCount > old.length) return false;
+    return old.every((note, i) => note.hash === current[i]?.hash
+        && (!strict || note.index === current[i].index));
 };
 
 export const planAcpTurn = ({
@@ -1096,7 +1114,10 @@ export const planAcpTurn = ({
         reuseReason = 'no_session';
     } else {
         const sysCompat = evaluateLeadingSystemCompatibility({ previousSession, leadingSystem, systemHash });
-        if (!sysCompat.compatible) {
+        const notesMatch = historyNotesMatch(dialogueEntries, previousSession, normalizedPolicy === 'auto_clean');
+        if (!notesMatch) {
+            reuseReason = 'history_notes_changed';
+        } else if (!sysCompat.compatible) {
             reuseReason = 'system_changed';
         } else if (dialogueEntries.length > previousSession.confirmedPrefixCount) {
             const exactPrefixMatch = computePrefixHash(dialogueEntries, previousSession.confirmedPrefixCount) === previousSession.confirmedPrefixHash;
@@ -1124,7 +1145,7 @@ export const planAcpTurn = ({
         }
 
         // L3：滑动窗口 / 隐藏 user 窗口 / 轻量分歧（Swipe 或编辑最近 1~2 楼）复用
-        if (!canReuse && sysCompat.compatible && Array.isArray(previousSession.dialogueFingerprints) && previousSession.dialogueFingerprints.length > 0 && dialogueEntries.length > 0) {
+        if (!canReuse && notesMatch && sysCompat.compatible && Array.isArray(previousSession.dialogueFingerprints) && previousSession.dialogueFingerprints.length > 0 && dialogueEntries.length > 0) {
             const lastIsUser = dialogueEntries[dialogueEntries.length - 1]?.role === 'user';
             const priorEntries = lastIsUser ? dialogueEntries.slice(0, -1) : dialogueEntries;
             const alignment = analyzeSlidingWindowAlignment(
@@ -1287,6 +1308,7 @@ export const computeNextConfirmedPrefix = ({ dialogueEntries, assistantText, ass
         .slice(-MAX_DIALOGUE_FINGERPRINTS)
         .map(e => buildDialogueEntryFingerprint(e, cleanAssistantName));
     return {
+        historyNotes: historyNotes(baseEntries),
         confirmedPrefixCount: nextEntries.length,
         confirmedPrefixHash: computePrefixHash(nextEntries, nextEntries.length),
         confirmedInputCount: baseEntries.length,

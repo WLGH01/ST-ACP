@@ -80,6 +80,7 @@ const state = {
     lastSessionId: '',
     lastSessionReused: false,
     lastTurnAt: 0,
+    keepAlivePending: false,
     needsSessionRefresh: false,
     nextTailPending: false,
     lastUsage: null,
@@ -161,6 +162,7 @@ const getChatRolloverState = () => {
     return {
         summary: String(raw.summary || '').trim(),
         summarizedFloors: Number(raw.summarizedFloors) || 0,
+        previousSnapshot: raw.previousSnapshot || null,
         updatedAt: Number(raw.updatedAt) || 0
     };
 };
@@ -179,8 +181,8 @@ const saveChatRolloverState = async (patch) => {
         ...(patch || {}),
         updatedAt: Date.now()
     };
-    await ctx.saveMetadata?.();
-    await ctx.saveChat?.();
+    if (!ctx.saveChat) throw new Error('酒馆未提供聊天保存接口');
+    await ctx.saveChat();
 };
 
 const getActiveAcpModel = () => {
@@ -284,7 +286,10 @@ if (!window.__ST_ACP_FETCH_PATCHED__) {
             state.lastSessionReused = Boolean(info?.reused);
             state.lastTurnAt = Date.now();
             state.lastChunkCount = Number(info?.chunked?.chunkCount) || 0;
-            if (!state.lastSessionReused) state.needsSessionRefresh = false;
+            if (!state.lastSessionReused) {
+                state.needsSessionRefresh = false;
+                state.lastContextUsage = null;
+            }
             renderAllPanels();
         },
         onUsageEvent: (usage) => {
@@ -376,6 +381,10 @@ const refreshStatus = async ({ includeQuota = false, refresh = false, silent = f
     try {
         const query = `?quota=${includeQuota ? '1' : '0'}${refresh ? '&refresh=1&forceQuota=1' : ''}`;
         const payload = await apiRequest(`/status${query}`);
+        if (includeQuota && !payload.quota) {
+            state.quota = null;
+            state.quotaCachedAt = 0;
+        }
         applyStatusPayload(payload);
         return payload;
     } catch (error) {
@@ -413,7 +422,7 @@ const switchToAcpMode = async () => {
         urlInput.dispatchEvent(new Event('change', { bubbles: true }));
     }
     renderAllPanels();
-    const status = await refreshStatus({ includeQuota: true, refresh: false, silent: true });
+    const status = await refreshStatus({ includeQuota: false, refresh: false, silent: true });
     if (status?.authenticated) {
         triggerStReconnect();
         notify('success', '已切换到 Google Antigravity ACP，正在刷新酒馆模型列表...');
@@ -590,39 +599,79 @@ const generateRolloverSummaryText = async (plan, ctx) => {
     return cleaned;
 };
 
-const applyRolloverAndResetSession = async ({ summarizeIndices = [], newSummary = '', ctx }) => {
-    const cleanSummary = String(newSummary || '').trim();
-    const prev = getChatRolloverState();
-    let hiddenNow = 0;
-
-    if (Array.isArray(ctx?.chat)) {
-        for (const idx of summarizeIndices) {
-            const msg = ctx.chat[idx];
-            if (!msg || msg.is_system) continue;
-            msg.is_system = true;
-            hiddenNow += 1;
-            document.querySelectorAll(`.mes[mesid="${idx}"]`).forEach((el) => {
-                el.setAttribute('is_system', 'true');
-            });
+// 捕获待归档原文。生成期间发生切换、编辑或另一轮归档时，拒绝提交旧草稿。
+const captureRollover = (ctx, indices = []) => {
+    const key = getCurrentConversationKey();
+    const updatedAt = getChatRolloverState().updatedAt;
+    const read = () => JSON.stringify(indices.map(i => {
+        const m = ctx.chat[i];
+        return [m?.name, m?.is_user, m?.is_system, m?.mes, m?.content, m?.send_date];
+    }));
+    const original = read();
+    return () => {
+        if (key !== getCurrentConversationKey() || ctx.chat !== getContextSafe()?.chat
+            || updatedAt !== getChatRolloverState().updatedAt || original !== read()) {
+            throw new Error('聊天或待归档内容已变化，请重新操作');
         }
+    };
+};
+
+const applyRolloverAndResetSession = async ({ summarizeIndices = [], newSummary = '', ctx, validate, undo = false }) => {
+    validate();
+    const key = getCurrentConversationKey();
+    const prev = getChatRolloverState();
+    const snapshot = prev.previousSnapshot;
+    const batchId = undo ? snapshot?.batchId : (globalThis.crypto?.randomUUID?.() || String(Date.now()));
+    const indices = undo
+        ? ctx.chat.flatMap((msg, i) => msg.extra?.stAcpBatch === batchId && msg.is_system ? [i] : [])
+        : summarizeIndices;
+    if (undo && (!batchId || !indices.length || indices.length !== snapshot.count)) {
+        throw new Error('归档楼层已变化，无法安全撤销');
     }
 
-    await saveChatRolloverState({
-        summary: cleanSummary,
-        summarizedFloors: prev.summarizedFloors + hiddenNow
+    const changes = indices.map(i => {
+        const msg = ctx.chat[i];
+        return { i, msg, hidden: msg.is_system, extra: msg.extra };
     });
-
-    await apiRequest('/sessions/reset', {
-        method: 'POST',
-        body: { conversationKey: getCurrentConversationKey() }
-    }).catch(() => {});
-
-    state.lastSessionId = '';
-    state.lastSessionReused = false;
-    state.lastUsage = null;
-    state.lastContextUsage = null;
-    state.lastChunkCount = 0;
-    return { hiddenNow };
+    const setHidden = (i, msg, hidden) => {
+        msg.is_system = hidden;
+        if (key === getCurrentConversationKey()) {
+            document.querySelectorAll(`.mes[mesid="${i}"]`).forEach(el => el.setAttribute('is_system', String(Boolean(hidden))));
+        }
+    };
+    const oldMetadata = ctx.chatMetadata?.stAcpRollover;
+    try {
+        for (const { i, msg } of changes) {
+            msg.extra = { ...msg.extra };
+            if (undo) delete msg.extra.stAcpBatch;
+            else msg.extra.stAcpBatch = batchId;
+            setHidden(i, msg, !undo);
+        }
+        await saveChatRolloverState({
+            summary: undo ? snapshot.summary : String(newSummary || '').trim(),
+            summarizedFloors: undo ? snapshot.summarizedFloors : prev.summarizedFloors + indices.length,
+            previousSnapshot: undo ? null : (indices.length ? {
+                batchId, count: indices.length, summary: prev.summary, summarizedFloors: prev.summarizedFloors
+            } : snapshot)
+        });
+    } catch (error) {
+        ctx.chatMetadata.stAcpRollover = oldMetadata;
+        for (const { i, msg, hidden, extra } of changes) {
+            msg.extra = extra;
+            setHidden(i, msg, hidden);
+        }
+        throw error;
+    }
+    try {
+        await apiRequest('/sessions/reset', { method: 'POST', body: { conversationKey: key } });
+    } catch (cause) {
+        throw Object.assign(new Error('总结已保存，但 ACP 会话重置失败，请手动重置当前会话', { cause }), { saved: true });
+    }
+    if (key === getCurrentConversationKey()) {
+        Object.assign(state, { lastSessionId: '', lastSessionReused: false, lastUsage: null,
+            lastContextUsage: null, lastChunkCount: 0, lastTurnAt: 0, keepAlivePending: false });
+    }
+    return { hiddenNow: indices.length };
 };
 
 const closeRolloverModal = () => {
@@ -714,23 +763,29 @@ const runManualRollover = async () => {
         excludeLastUserMessage: false,
         includeManual: true
     });
+    if (plan.oversized) {
+        notify('warning', '首条待归档消息超过单批 6 万字符，未隐藏任何内容。');
+        return;
+    }
     if (!plan.shouldRollover) {
         notify('warning', `当前仅 ${plan.visibleCount} 条可见楼层，尚无早于「保留最近 ${settings.rolloverKeepFloors} 楼」的内容可归档；可先调小保留楼数后再试。`);
         return;
     }
 
+    const validate = captureRollover(ctx, plan.summarizeIndices);
     state.rolloverBusy = true;
     renderAllPanels();
     notify('info', `正在通过 ACP 总结前 ${plan.summarizeIndices.length} 楼剧情（完成后供你确认编辑）...`);
     try {
         const draftSummary = await generateRolloverSummaryText(plan, ctx);
+        validate();
         openRolloverModal({
             title: '📝 手动总结并开启新 ACP 会话',
             hint: `确认后将把前 ${plan.summarizeIndices.length} 条对话标记为对 AI 隐藏（你仍可在当前聊天窗口上滑查看），保留最近 ${plan.retainedIndices.length} 条原文衔接，并清空重置 ACP 会话。`,
             initialSummary: draftSummary,
             confirmLabel: '确认写入并开启新会话',
             onConfirm: async (finalSummary) => {
-                const { hiddenNow } = await applyRolloverAndResetSession({
+                const { hiddenNow } = await applyRolloverAndResetSession({ validate,
                     summarizeIndices: plan.summarizeIndices,
                     newSummary: finalSummary,
                     ctx
@@ -749,6 +804,7 @@ const runManualRollover = async () => {
 const openSummaryEditorModal = () => {
     const ctx = getContextSafe();
     if (!ctx) return;
+    const validate = captureRollover(ctx);
     const rollover = getChatRolloverState();
     openRolloverModal({
         title: '📄 查看 / 编辑当前对话前情总结',
@@ -757,7 +813,7 @@ const openSummaryEditorModal = () => {
         confirmLabel: '保存并重置 ACP 会话',
         allowClear: Boolean(rollover.summary),
         onConfirm: async (finalSummary) => {
-            await applyRolloverAndResetSession({
+            await applyRolloverAndResetSession({ validate,
                 summarizeIndices: [],
                 newSummary: finalSummary,
                 ctx
@@ -765,7 +821,7 @@ const openSummaryEditorModal = () => {
             notify('success', '已更新前情总结并重置 ACP 会话');
         },
         onClear: async () => {
-            await applyRolloverAndResetSession({
+            await applyRolloverAndResetSession({ validate,
                 summarizeIndices: [],
                 newSummary: '',
                 ctx
@@ -791,8 +847,10 @@ const maybeAutoRolloverBeforeGeneration = async (type, dryRun) => {
         excludeLastUserMessage: true,
         includeManual: false
     });
+    if (plan.oversized) return notify('warning', '待归档首楼过长，已跳过本次自动总结');
     if (!plan.shouldRollover) return;
 
+    const validate = captureRollover(ctx, plan.summarizeIndices);
     state.rolloverBusy = true;
     renderAllPanels();
     const triggerDesc = plan.triggerReason === 'context_tokens'
@@ -801,13 +859,14 @@ const maybeAutoRolloverBeforeGeneration = async (type, dryRun) => {
     notify('info', `${triggerDesc}，正在静默总结前 ${plan.summarizeIndices.length} 楼并无缝开启新会话...`);
     try {
         const newSummary = await generateRolloverSummaryText(plan, ctx);
-        const { hiddenNow } = await applyRolloverAndResetSession({
+        const { hiddenNow } = await applyRolloverAndResetSession({ validate,
             summarizeIndices: plan.summarizeIndices,
             newSummary,
             ctx
         });
         notify('success', `已自动总结归档 ${hiddenNow} 楼（保留最近 ${plan.retainedIndices.length} 楼原文衔接），无缝切换至新 ACP 会话！`);
     } catch (error) {
+        if (error?.saved) return notify('warning', error.message);
         notify('warning', `自动总结开新会话未完成，本次保持原上下文继续生成：${error?.message || '未知错误'}`);
     } finally {
         state.rolloverBusy = false;
@@ -936,15 +995,15 @@ const renderQuotaGridHtml = () => {
                 <div class="st-acp-quota-card">
                     <div class="st-acp-quota-title">${escapeHtml(group.name)}</div>
                     ${(group.buckets || []).map((b) => {
-                        const pct = Math.max(0, Math.min(100, Math.round((Number(b.remainingFraction) || 0) * 100)));
+                        const pct = Number.isFinite(b.remainingFraction) ? Math.round(b.remainingFraction * 100) : null;
                         const barCls = pct <= 15 ? 'is-low' : (pct <= 40 ? 'is-mid' : '');
                         return `
                             <div class="st-acp-quota-item">
                                 <div class="st-acp-quota-row">
                                     <span>${escapeHtml(b.window === 'weekly' ? '每周剩余' : (b.window === '5h' ? '5 小时剩余' : b.name))}</span>
-                                    <span class="st-acp-quota-pct">${pct}%</span>
+                                    <span class="st-acp-quota-pct">${pct === null ? '未知' : pct + '%'}</span>
                                 </div>
-                                <div class="st-acp-progress-track"><div class="st-acp-progress-fill ${barCls}" style="width:${pct}%"></div></div>
+                                ${pct === null ? '' : `<div class="st-acp-progress-track"><div class="st-acp-progress-fill ${barCls}" style="width:${pct}%"></div></div>`}
                             </div>
                         `;
                     }).join('')}
@@ -1082,7 +1141,7 @@ const renderConsoleUsageTabHtml = () => {
         <div class="st-acp-section-box">
             <div class="st-acp-rollover-head">
                 <b>官方配额剩余</b>
-                <span class="st-acp-muted-tag">${state.quotaCachedAt ? `更新于 ${formatTimeShort(state.quotaCachedAt)}` : '按需查询（60 秒缓存）'}</span>
+                <span class="st-acp-muted-tag">${state.quotaCachedAt ? `更新于 ${formatTimeShort(state.quotaCachedAt)}` : '点击刷新查询额度'}</span>
             </div>
             ${renderQuotaGridHtml()}
         </div>
@@ -1160,15 +1219,16 @@ const refreshModelsList = async () => {
 
 const refreshSessionInfo = async () => {
     try {
-        const res = await apiRequest(`/session-info?chatKey=${encodeURIComponent(getCurrentConversationKey())}`);
+        const key = getCurrentConversationKey();
+        const res = await apiRequest(`/session-info?chatKey=${encodeURIComponent(key)}`);
+        if (key !== getCurrentConversationKey()) return;
         if (res?.ok) {
             state.lastSessionId = String(res.sessionId || '');
             state.lastTurnAt = Number(res.lastTurnAt) || 0;
             state.needsSessionRefresh = Boolean(res.needsSessionRefresh);
             state.nextTailPending = Boolean(res.nextTailPending);
-            if (res.lastContextUsage && res.lastContextUsage.size > 0) {
-                state.lastContextUsage = res.lastContextUsage;
-            }
+            state.keepAlivePending = Boolean(res.keepAlivePending);
+            state.lastContextUsage = res.lastContextUsage?.size > 0 ? res.lastContextUsage : null;
             renderAllPanels();
         }
     } catch { }
@@ -1562,6 +1622,7 @@ const renderConsoleSettingsTabHtml = () => {
                 <button type="button" class="st-acp-seg-btn ${settings.trailingDedupMode === 'full' ? 'is-active' : ''}" data-acp-dedup-mode="full" title="仅发动态变化行，最高前缀缓存命中率">极限</button>
             </div>
             ${settings.trailingDedupMode !== 'off' ? `
+                <button type="button" class="menu_button" data-acp-action="keep-alive">${state.keepAlivePending ? '取消下轮重申' : '下轮重申完整尾注（仅当前聊天）'}</button>
                 <div class="st-acp-inline-input">
                     <span title="0 表示默认关闭自动重灌，推荐配合「提示词编排 → 尾部提醒」防遗忘">每几轮重申完整尾注（0=不重申）</span>
                     <input type="number" min="0" max="50" step="1" class="text_pole" data-acp-input="trailing-refresh-interval" value="${escapeHtml(settings.trailingRefreshInterval)}">
@@ -1579,6 +1640,7 @@ const renderConsoleSettingsTabHtml = () => {
                     <div class="menu_button ${state.rolloverBusy ? 'disabled' : ''}" data-acp-action="manual-rollover">
                         <i class="fa-solid fa-file-pen"></i> ${state.rolloverBusy ? '总结中...' : '立即总结'}
                     </div>
+                    ${rollover.previousSnapshot ? '<button class="menu_button" type="button" data-acp-action="undo-rollover">撤销上次归档</button>' : ''}
                     <div class="menu_button" data-acp-action="edit-summary">
                         <i class="fa-solid fa-scroll"></i> 前情总结
                     </div>
@@ -1864,8 +1926,8 @@ const openConsoleModal = (tab = '') => {
     if (state.consoleTab === 'diagnostics') {
         void refreshDiagnostics({ silent: true });
     }
-    if (state.status === 'unknown' || state.quota === null) {
-        void refreshStatus({ includeQuota: true, refresh: false, silent: true });
+    if (state.status === 'unknown') {
+        void refreshStatus({ includeQuota: false, refresh: false, silent: true });
     }
 };
 
@@ -1875,7 +1937,8 @@ const getQuotaCapsuleText = () => {
     let pWeek = null;
     for (const g of state.quota) {
         for (const b of (g.buckets || [])) {
-            const pct = Math.max(0, Math.min(100, Math.round((Number(b.remainingFraction) || 0) * 100)));
+            const pct = Number.isFinite(b.remainingFraction) ? Math.round(b.remainingFraction * 100) : null;
+            if (pct === null) continue;
             if (b.window === '5h' && (p5h === null || pct < p5h)) p5h = pct;
             if (b.window === 'weekly' && (pWeek === null || pct < pWeek)) pWeek = pct;
         }
@@ -1999,6 +2062,7 @@ const bindCardEvents = (container) => {
                 await resetCurrentSession();
                 state.needsSessionRefresh = false;
                 state.lastTurnAt = 0;
+                state.keepAlivePending = false;
                 renderAllPanels({ forceConsole: true });
             } else if (action === 'login-code') await startLogin({ forceCodeFlow: true });
             else if (action === 'login-auto') await startLogin({ forceCodeFlow: false });
@@ -2015,8 +2079,20 @@ const bindCardEvents = (container) => {
                 await completeLogin(codeValue);
             } else if (action === 'manual-rollover') {
                 await runManualRollover();
+            } else if (action === 'undo-rollover') {
+                if (state.rolloverBusy || !window.confirm('恢复上批隐藏的楼层及归档前的总结？之后对总结的编辑也会撤销。')) return;
+                const ctx = getContextSafe();
+                await applyRolloverAndResetSession({ ctx, validate: captureRollover(ctx), undo: true });
+                renderAllPanels({ forceConsole: true });
+                notify('success', '已撤销上次归档');
             } else if (action === 'edit-summary') {
                 openSummaryEditorModal();
+            } else if (action === 'keep-alive') {
+                await apiRequest('/sessions/keep-alive', {
+                    method: 'POST',
+                    body: { conversationKey: getCurrentConversationKey(), enabled: !state.keepAlivePending }
+                });
+                await refreshSessionInfo();
             } else if (action === 'toggle-tail-next') {
                 await toggleNextTailPending();
             } else if (action === 'prompt-save') {
@@ -2378,7 +2454,7 @@ const bindCardEvents = (container) => {
     if (intervalInput) {
         intervalInput.addEventListener('change', () => {
             const s = getExtSettings();
-            const val = Math.max(4, Math.min(500, Math.round(Number(intervalInput.value) || DEFAULT_SETTINGS.rolloverFloorInterval)));
+            const val = Math.max(0, Math.min(500, Math.round(Number(intervalInput.value) || 0)));
             s.rolloverFloorInterval = val;
             saveExtSettings();
             renderAllPanels({ forceConsole: true });
@@ -2562,6 +2638,7 @@ const mountUi = () => {
                 state.lastSessionId = '';
                 state.lastSessionReused = false;
                 state.lastTurnAt = 0;
+                state.keepAlivePending = false;
                 state.needsSessionRefresh = false;
                 state.lastUsage = null;
                 state.lastContextUsage = null;
@@ -2578,7 +2655,10 @@ const mountUi = () => {
             eventSource.on(eventTypes.GENERATION_STARTED, (type, _opts, dryRun) => maybeAutoRolloverBeforeGeneration(type, dryRun));
         }
         if (eventTypes.MESSAGE_RECEIVED || eventTypes.MESSAGE_SENT) {
-            const refreshCount = () => renderAllPanels();
+            const refreshCount = () => {
+                renderAllPanels();
+                if (state.keepAlivePending && isCurrentlyUsingAcp()) void refreshSessionInfo();
+            };
             if (eventTypes.MESSAGE_RECEIVED) eventSource.on(eventTypes.MESSAGE_RECEIVED, refreshCount);
             if (eventTypes.MESSAGE_SENT) eventSource.on(eventTypes.MESSAGE_SENT, refreshCount);
         }
@@ -2587,7 +2667,7 @@ const mountUi = () => {
     renderAllPanels();
     // 仅当当前已选中 Antigravity ACP 时，启动时做一次轻量状态探测与编排加载
     if (isCurrentlyUsingAcp()) {
-        void refreshStatus({ includeQuota: true, refresh: false, silent: true });
+        void refreshStatus({ includeQuota: false, refresh: false, silent: true });
         void refreshModelsList();
         void refreshSessionInfo();
         void refreshPromptLayers({ silent: true });

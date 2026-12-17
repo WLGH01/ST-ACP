@@ -199,6 +199,12 @@ const parseConfiguredArgs = (customArgs) => {
     return ['acp', '--stdio', '--agent', ACP_TEXT_AGENT_NAME, '--disable-telemetry'];
 };
 
+export const normalizeQuotaFraction = (value) => {
+    if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return null;
+    const fraction = Number(value);
+    return Number.isFinite(fraction) && fraction >= 0 && fraction <= 1 ? fraction : null;
+};
+
 export class AcpRuntimeBridge {
     constructor(options = {}) {
         const extraBinCandidates = Array.isArray(options.binaryCandidates) ? options.binaryCandidates : [];
@@ -255,6 +261,7 @@ export class AcpRuntimeBridge {
         this.promptLayersStore = new AcpPromptLayersStore(path.join(this.dataDir, PROMPT_LAYERS_FILE_NAME));
         this.appliedSystemPromptByChat = new Map();
         this.lastContextUsageByChat = new Map();
+        this.pendingKeepAlive = new Set();
         this.diagnosticLogs = [];
         this.promptSnapshots = new Map();
         this._allowedReadDirs = [];
@@ -598,6 +605,7 @@ export class AcpRuntimeBridge {
                     thoughtLevel: String(rec.thoughtLevel || ''),
                     confirmedPrefixCount: Number(rec.confirmedPrefixCount) || 0,
                     confirmedPrefixHash: String(rec.confirmedPrefixHash || ''),
+                    historyNotes: Array.isArray(rec.historyNotes) ? rec.historyNotes : undefined,
                     confirmedInputCount: Number(rec.confirmedInputCount) || 0,
                     confirmedInputHash: String(rec.confirmedInputHash || ''),
                     lastAssistantLooseHash: String(rec.lastAssistantLooseHash || ''),
@@ -669,6 +677,7 @@ export class AcpRuntimeBridge {
                 thoughtLevel: entry.thoughtLevel || '',
                 confirmedPrefixCount: entry.confirmedPrefixCount,
                 confirmedPrefixHash: entry.confirmedPrefixHash,
+                historyNotes: entry.historyNotes,
                 confirmedInputCount: Number(entry.confirmedInputCount) || 0,
                 confirmedInputHash: String(entry.confirmedInputHash || ''),
                 lastAssistantLooseHash: String(entry.lastAssistantLooseHash || ''),
@@ -936,7 +945,7 @@ export class AcpRuntimeBridge {
                             id: String(bucket?.id || ''),
                             name: String(bucket?.name || ''),
                             window: String(bucket?.window || ''),
-                            remainingFraction: Number(bucket?.remaining_fraction),
+                            remainingFraction: normalizeQuotaFraction(bucket?.remaining_fraction),
                             resetTime: String(bucket?.reset_time || '')
                         }))
                     }));
@@ -1364,6 +1373,14 @@ export class AcpRuntimeBridge {
             }));
     }
 
+    setKeepAlive(conversationKey, enabled) {
+        const key = String(conversationKey || '').trim().slice(0, 160);
+        if (!key || key.startsWith('aux::')) throw new Error('请选择有效的聊天');
+        if (enabled) this.pendingKeepAlive.add(key);
+        else this.pendingKeepAlive.delete(key);
+        return { ok: true, keepAlivePending: this.pendingKeepAlive.has(key) };
+    }
+
     getSessionInfo(conversationKey = '') {
         this._loadPersistedSessionsSync();
         const key = String(conversationKey || '').trim().slice(0, 160);
@@ -1384,7 +1401,8 @@ export class AcpRuntimeBridge {
             thoughtLevel: entry?.thoughtLevel || '',
             lastTurnAt: Number(entry?.updatedAt) || 0,
             lastContextUsed: Number(entry?.lastContextUsed) || 0,
-            lastContextUsage: (key && this.lastContextUsageByChat.get(key)) || null,
+            keepAlivePending: this.pendingKeepAlive.has(key),
+            lastContextUsage: (entry && key && this.lastContextUsageByChat.get(key)) || null,
             needsSessionRefresh,
             nextTailPending: Boolean(layerState.nextTailPending),
             chatLayerMode: layerState.chatMode
@@ -1411,6 +1429,7 @@ export class AcpRuntimeBridge {
             const entry = this.sessions.get(key);
             this.appliedSystemPromptByChat.delete(key);
             this.lastContextUsageByChat.delete(key);
+            this.pendingKeepAlive.delete(key);
             this.promptLayersStore.resetTailTurnCounter(key);
             if (entry) {
                 this.sessions.delete(key);
@@ -1422,6 +1441,7 @@ export class AcpRuntimeBridge {
         } else {
             this.appliedSystemPromptByChat.clear();
             this.lastContextUsageByChat.clear();
+            this.pendingKeepAlive.clear();
             for (const [k, entry] of this.sessions.entries()) {
                 if (entry.busy) continue;
                 this.sessions.delete(k);
@@ -1582,6 +1602,7 @@ export class AcpRuntimeBridge {
                 ? this.promptLayersStore.resolveTailReminderForTurn(key, { isFreshSession: willLikelyBeFresh })
                 : { triggered: false, reason: '', content: '', includeFullPreset: false };
 
+            const keepAlivePending = this.pendingKeepAlive.has(key);
             const buildTurnPlan = ({ prevSession = existing, forceReset = Boolean(resetSession) } = {}) => planAcpTurn({
                 messages,
                 previousSession: prevSession,
@@ -1591,7 +1612,7 @@ export class AcpRuntimeBridge {
                 trailingDedupMode,
                 trailingRefreshInterval,
                 tailReminderContent: tailReminder.content,
-                forceRefreshTrailing: Boolean(forceRefreshTrailing || tailReminder.includeFullPreset),
+                forceRefreshTrailing: Boolean(forceRefreshTrailing || tailReminder.includeFullPreset || keepAlivePending),
                 compatAssistantPrefill: Boolean(compatAssistantPrefill)
             });
 
@@ -1670,6 +1691,7 @@ export class AcpRuntimeBridge {
                 const chunkCount = chunkPlan.status === 'chunked' ? chunkPlan.chunkCount : 1;
 
                 if (!sessionReused) {
+                    this.lastContextUsageByChat.delete(key);
                     if (existing?.sessionId && this.sessions.has(key)) {
                         this.sessions.delete(key);
                         if (!existing.needsResume) {
@@ -1735,6 +1757,7 @@ export class AcpRuntimeBridge {
                     thoughtLevel: activeThoughtLevel,
                     confirmedPrefixCount: confirmedPrefixCountForEstimate,
                     confirmedPrefixHash: sessionReused ? (existing?.confirmedPrefixHash || '') : '',
+                    historyNotes: sessionReused ? existing?.historyNotes : undefined,
                     confirmedInputCount: sessionReused ? (Number(existing?.confirmedInputCount) || 0) : 0,
                     confirmedInputHash: sessionReused ? (existing?.confirmedInputHash || '') : '',
                     lastAssistantLooseHash: sessionReused ? (existing?.lastAssistantLooseHash || '') : '',
@@ -1983,8 +2006,13 @@ export class AcpRuntimeBridge {
                     });
                     if (usage) onEvent?.({ type: 'usage', usage });
 
-                    if (key.startsWith('aux::')) {
+                    if (keepAlivePending) this.pendingKeepAlive.delete(key);
+                    if (isAuxKey || sessionPolicy === 'stateless') {
                         this.sessions.delete(key);
+                        if (!isAuxKey) {
+                            this.promptLayersStore.commitTailReminderTurn(key, tailReminder, { isFreshSession: true });
+                            await this._persistSessions();
+                        }
                         await this._closeSessionQuietly(sessionId);
                     } else {
                         const nextPrefix = computeNextConfirmedPrefix({
@@ -1992,6 +2020,7 @@ export class AcpRuntimeBridge {
                             assistantText: fullText,
                             assistantName
                         });
+                        sessionEntry.historyNotes = nextPrefix.historyNotes;
                         sessionEntry.confirmedPrefixCount = nextPrefix.confirmedPrefixCount;
                         sessionEntry.confirmedPrefixHash = nextPrefix.confirmedPrefixHash;
                         sessionEntry.confirmedInputCount = nextPrefix.confirmedInputCount;

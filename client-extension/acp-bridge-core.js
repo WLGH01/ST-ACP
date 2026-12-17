@@ -103,6 +103,7 @@ export const collectRolloverPlan = (chat = [], {
     contextUsed = 0,
     contextTriggerTokens = 0,
     excludeLastUserMessage = true,
+    maxTranscriptChars = 60000,
     includeManual = false
 } = {}) => {
     const list = Array.isArray(chat) ? chat : [];
@@ -127,8 +128,22 @@ export const collectRolloverPlan = (chat = [], {
     const safeCtxUsed = Math.max(0, Math.floor(Number(contextUsed) || 0));
     const safeCtxTrigger = Math.max(0, Math.floor(Number(contextTriggerTokens) || 0));
     const keepCount = Math.min(safeKeep, priorVisibleCount);
-    const summarizeIndices = keepCount > 0 ? candidatePool.slice(0, -keepCount) : candidatePool.slice();
-    const retainedIndices = keepCount > 0 ? candidatePool.slice(-keepCount) : [];
+    // 仅归档能完整放入本批的连续楼层，避免截断正文后隐藏原文。
+    const budget = Math.max(8000, Math.floor(Number(maxTranscriptChars) || 60000));
+    const summarizeIndices = [];
+    let chars = 0;
+    let oversized = false;
+    for (const idx of candidatePool.slice(0, priorVisibleCount - keepCount)) {
+        const msg = list[idx];
+        const size = String(msg.mes || msg.content || '').length + String(msg.name || '').length + 5;
+        if (chars + size > budget) {
+            oversized = !summarizeIndices.length;
+            break;
+        }
+        chars += size;
+        summarizeIndices.push(idx);
+    }
+    const retainedIndices = candidatePool.slice(summarizeIndices.length);
 
     const hasUserTurn = summarizeIndices.some(idx => Boolean(list[idx]?.is_user));
     const floorTriggered = safeTrigger > 0 && priorVisibleCount >= safeTrigger;
@@ -138,6 +153,7 @@ export const collectRolloverPlan = (chat = [], {
         : ((floorTriggered || contextTriggered) && summarizeIndices.length > 0 && hasUserTurn);
 
     return {
+        oversized,
         shouldRollover: Boolean(thresholdReached),
         triggerReason: includeManual ? 'manual' : (contextTriggered ? 'context_tokens' : (floorTriggered ? 'floor_interval' : '')),
         priorVisibleCount,
@@ -527,6 +543,7 @@ export const createStAcpFetchInterceptor = ({
         const conversationKey = (isQuiet || isTest)
             ? `aux::${isTest ? 'test' : 'quiet'}::${turnId}`
             : String(getConversationKey() || 'default');
+        const isCurrentChat = () => !isQuiet && !isTest && conversationKey === String(getConversationKey() || 'default');
         const reasoningEffort = String(payload.reasoning_effort || settings.defaultReasoningEffort || '').trim();
         const rawMessages = Array.isArray(payload.messages) ? payload.messages : [];
         const finalMessages = (!isQuiet && !isTest)
@@ -600,13 +617,13 @@ export const createStAcpFetchInterceptor = ({
                     turnId,
                     signal: init?.signal,
                     onSession: (info) => {
-                        if (!isQuiet && !isTest) onSessionEvent?.(info);
+                        if (isCurrentChat()) onSessionEvent?.(info);
                     },
                     onUsage: (usage) => {
-                        if (!isQuiet && !isTest) onUsageEvent?.(usage);
+                        if (isCurrentChat()) onUsageEvent?.(usage);
                     },
                     onContextUsage: (ctxUsage) => {
-                        if (!isQuiet && !isTest) onContextUsage?.(ctxUsage);
+                        if (isCurrentChat()) onContextUsage?.(ctxUsage);
                     },
                     onFinally: () => {
                         init?.signal?.removeEventListener('abort', onAbort);
@@ -619,7 +636,7 @@ export const createStAcpFetchInterceptor = ({
                 const msg = translateAcpError(data.error, acpRes.status, data.code, data.acpStatus);
                 return makeJsonResponse({ error: { message: msg, code: data.code || 502 } }, 502);
             }
-            if (!isQuiet && !isTest && data?.sessionId) {
+            if (isCurrentChat() && data?.sessionId) {
                 onSessionEvent?.({
                     sessionId: data.sessionId,
                     reused: Boolean(data.sessionReused),
@@ -628,10 +645,10 @@ export const createStAcpFetchInterceptor = ({
                     ...(Number(data.chunkCount) > 1 ? { chunked: { chunkCount: Number(data.chunkCount) } } : {})
                 });
             }
-            if (!isQuiet && !isTest && data?.usage) {
+            if (isCurrentChat() && data?.usage) {
                 onUsageEvent?.(data.usage);
             }
-            if (!isQuiet && !isTest && data?.contextUsage) {
+            if (isCurrentChat() && data?.contextUsage) {
                 onContextUsage?.(data.contextUsage);
             }
 

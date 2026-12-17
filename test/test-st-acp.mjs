@@ -28,7 +28,7 @@ import {
     planAcpTurn,
     resolveTurnUsage
 } from '../server-plugin/acp-message-adapter.mjs';
-import { AcpRuntimeBridge } from '../server-plugin/acp-runtime.mjs';
+import { AcpRuntimeBridge, normalizeQuotaFraction } from '../server-plugin/acp-runtime.mjs';
 import { AcpUsageLedger } from '../server-plugin/acp-usage-ledger.mjs';
 import {
     ACP_SENTINEL_URL,
@@ -640,6 +640,51 @@ try {
     });
 
     console.log('\n[4] b93f241 尾注去重开关与长会话分代总结（选项 B）');
+    check('额度区分未知与耗尽，预填排除角色和工具调用', () => {
+        for (const v of [null, undefined, '', ' ', false, -1, 1.1, 'bad']) assert.equal(normalizeQuotaFraction(v), null);
+        assert.equal(normalizeQuotaFraction(0), 0);
+        assert.equal(normalizeQuotaFraction('0.35'), 0.35);
+        for (const props of [{ name: '角色' }, { tool_calls: [{ function: { name: 'lookup' } }] }]) {
+            const messages = [{ role: 'user', content: '问题' }, { role: 'assistant', content: '正文', ...props }];
+            assert.equal(planAcpTurn({ messages, compatAssistantPrefill: true }).prefillStripped, false);
+        }
+    });
+
+    check('历史注记修改、删除及移动的分策略复用和每轮重申', () => {
+        const u = { role: 'user', content: '开场' };
+        const a = { role: 'assistant', content: '回应' };
+        const note = { role: 'system', content: '旧设定' };
+        const first = planAcpTurn({ messages: [u, note, a, u] });
+        const previousSession = {
+            sessionId: 'notes', systemHash: first.systemHash,
+            ...computeNextConfirmedPrefix({ dialogueEntries: first.dialogueEntries, assistantText: a.content })
+        };
+        for (const sessionPolicy of ['incremental', 'auto_clean']) {
+            const plan = (...history) => planAcpTurn({
+                messages: [...history, u], previousSession, sessionPolicy,
+                trailingDedupMode: 'full', trailingRefreshInterval: 1
+            });
+            assert.equal(plan(u, note, a, u, a).trailingRefreshed, true);
+            assert.equal(plan(u, a, u, a).mode, 'fresh');
+            assert.equal(plan(u, note, a, note, u, a).mode, 'fresh');
+            assert.equal(plan(u, { ...note, content: '更新' }, a, u, a).mode, 'fresh');
+            const moved = sessionPolicy === 'incremental' ? 'reuse' : 'fresh';
+            assert.equal(plan(u, a, note, u, a).mode, moved);
+            assert.equal(plan(u, a, u, a, note).mode, moved);
+        }
+    });
+
+    check('归档按完整楼层分批，超长首楼不隐藏', () => {
+        const history = Array.from({ length: 20 }, (_, i) => ({ is_user: i % 2 === 0, mes: '字'.repeat(3500) }));
+        const plan = collectRolloverPlan(history, { includeManual: true, keepFloors: 2, maxTranscriptChars: 8000 });
+        assert.deepEqual(plan.summarizeIndices, [0, 1]);
+        assert.equal(plan.retainedIndices.length, 18);
+        history[0].mes = '字'.repeat(65000);
+        const large = collectRolloverPlan(history, { includeManual: true });
+        assert.equal(large.oversized, true);
+        assert.equal(large.shouldRollover, false);
+    });
+
     check('planAcpTurn 根据 deduplicateTrailingNotes 开关切换全量重发与跨轮去重', () => {
         const leadingSys = { role: 'system', content: '前置人设' };
         const staticRule = { role: 'system', content: '静态后置规则：字数与格式要求' };
@@ -1091,6 +1136,9 @@ try {
 
         await fs.writeFile(rpcLogFile, '', 'utf8');
         const b1 = makeBridge();
+        b1.setKeepAlive('char::200::resume-chat', true);
+        assert.equal(b1.getSessionInfo('other').keepAlivePending, false);
+        assert.equal(b1.getSessionInfo('char::200::resume-chat').keepAlivePending, true);
         const r1 = await b1.runChatTurn({
             conversationKey: 'char::200::resume-chat',
             model: 'claude-sonnet-4-6',
@@ -1101,6 +1149,13 @@ try {
         });
         assert.equal(r1.sessionReused, false);
         assert.equal(r1.modelId, 'claude-sonnet-4-6');
+        assert.equal(b1.getSessionInfo('char::200::resume-chat').keepAlivePending, false);
+        await b1.runChatTurn({
+            conversationKey: 'other', model: 'claude-sonnet-4-6', sessionPolicy: 'stateless',
+            messages: [{ role: 'user', content: '临时会话' }]
+        });
+        assert.equal(b1.getSessionInfo('other').hasSession, false);
+        assert.equal(b1.getSessionInfo('other').lastContextUsage, null);
         await b1.dispose();
 
         // 模拟插件重启 / 进程销毁后重建 Bridge：应自动从 acp-sessions.json 加载并调用 session/resume + 重设模型

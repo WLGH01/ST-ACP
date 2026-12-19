@@ -78,6 +78,8 @@ const state = {
     activeSessions: 0,
     quota: null,
     proxyProtocol: '',
+    proxyEnabled: false,
+    proxyBusy: false,
     quotaCachedAt: 0,
     error: '',
     lastSessionId: '',
@@ -371,7 +373,10 @@ const clearPendingLogin = () => {
 
 const applyStatusPayload = (payload) => {
     if (!payload || typeof payload !== 'object') return;
-    if (payload.proxyProtocol !== undefined) state.proxyProtocol = payload.proxyProtocol;
+    if (!state.proxyBusy && payload.proxyProtocol !== undefined) {
+        state.proxyProtocol = payload.proxyProtocol;
+        state.proxyEnabled = payload.proxyEnabled ?? Boolean(payload.proxyProtocol);
+    }
     state.status = String(payload.status || (payload.authenticated ? 'ready' : 'error'));
     state.installed = Boolean(payload.installed);
     state.authenticated = Boolean(payload.authenticated);
@@ -1610,11 +1615,20 @@ const renderConsoleSettingsTabHtml = () => {
             </div>
             ${state.error ? `<div class="st-acp-error-box">${escapeHtml(state.error)}</div>` : ''}
             <div class="st-acp-actions">
-                <label>agy 代理 · ${state.proxyProtocol === 'http' ? 'HTTP' : state.proxyProtocol === 'socks5' ? 'SOCKS5' : '跟随系统'}
+                <label class="st-acp-switch-wrap is-inline">
+                    <input type="checkbox" role="switch" class="st-acp-switch-input" data-acp-proxy-switch
+                        ${state.proxyEnabled ? 'checked' : ''} ${!state.proxyProtocol || state.proxyBusy || state.authBusy || state.pendingLoginSessionId ? 'disabled' : ''}>
+                    <span class="st-acp-switch"></span>
+                    启用 agy 代理 · ${!state.proxyProtocol ? '未配置' : state.proxyEnabled ? '已开启' : '已关闭'}
+                </label>
+            </div>
+            <p>首次保存即开启。代理失败时阻止请求，关闭后保留地址和密码。浏览器授权页使用浏览器网络。</p>
+            <div class="st-acp-actions">
+                <label>代理地址 · ${state.proxyProtocol === 'http' ? 'HTTP' : state.proxyProtocol === 'socks5' ? 'SOCKS5' : '未配置'}
                     <input class="text_pole" type="password" autocomplete="new-password" data-acp-proxy placeholder="http://主机:端口 或 socks5://用户:密码@主机:端口">
                 </label>
                 <button type="button" class="menu_button" data-acp-action="save-proxy">保存代理</button>
-                <button type="button" class="menu_button" data-acp-action="clear-proxy">清除代理</button>
+                <button type="button" class="menu_button" data-acp-action="clear-proxy">清除配置</button>
             </div>
             <p>登录前将清除当前用户的 agy 凭据、会话和用量记录，取消登录也无法恢复。普通聊天和代理设置保留。</p>
             <div class="st-acp-actions">
@@ -2094,6 +2108,32 @@ const renderStatusBar = () => {
 
 const bindCardEvents = (container) => {
     if (!container) return;
+    const proxySwitch = container.querySelector('[data-acp-proxy-switch]');
+    const updateProxy = async (action) => {
+        if (state.proxyBusy || state.authBusy) return;
+        const input = container.querySelector('[data-acp-proxy]');
+        const toggle = action === 'toggle-proxy';
+        const proxy = toggle ? undefined : action === 'clear-proxy' ? '' : input?.value.trim();
+        if (!proxy && action === 'save-proxy') return notify('warning', '请填写代理地址');
+        const enabled = toggle ? !state.proxyEnabled : action !== 'clear-proxy' && (!state.proxyProtocol || state.proxyEnabled);
+        state.proxyBusy = true;
+        if (proxySwitch) proxySwitch.disabled = true;
+        try {
+            const result = await apiRequest('/proxy', { method: 'POST', body: { proxy, enabled } });
+            state.proxyProtocol = result.proxyProtocol;
+            state.proxyEnabled = result.proxyEnabled;
+            state.quota = null;
+            state.quotaCachedAt = 0;
+            if (input && !toggle) input.value = '';
+            notify('success', !result.proxyProtocol ? '已清除代理配置' : result.proxyEnabled ? '已启用代理，连接失败将阻止请求' : '代理已关闭，配置已保留');
+        } catch (error) {
+            notify('error', error.message || '代理保存失败');
+        } finally {
+            state.proxyBusy = false;
+            renderAllPanels({ forceConsole: true });
+        }
+    };
+    proxySwitch?.addEventListener('change', () => void updateProxy('toggle-proxy'));
     container.querySelectorAll('[data-acp-action]').forEach((el) => {
         el.addEventListener('click', async (ev) => {
             ev.preventDefault();
@@ -2129,18 +2169,7 @@ const bindCardEvents = (container) => {
                 state.keepAlivePending = false;
                 renderAllPanels({ forceConsole: true });
             } else if (action === 'save-proxy' || action === 'clear-proxy') {
-                const input = container.querySelector('[data-acp-proxy]');
-                const proxy = action === 'clear-proxy' ? '' : input?.value.trim();
-                if (!proxy && action === 'save-proxy') return notify('warning', '请填写代理地址');
-                try {
-                    const result = await apiRequest('/proxy', { method: 'POST', body: { proxy } });
-                    state.proxyProtocol = result.proxyProtocol;
-                    if (input) input.value = '';
-                    notify('success', proxy ? '已保存代理，下次连接生效' : '已恢复系统代理设置');
-                    renderAllPanels({ forceConsole: true });
-                } catch (error) {
-                    notify('error', error.message || '代理保存失败');
-                }
+                await updateProxy(action);
             } else if (action === 'login-code') await startLogin({ forceCodeFlow: true });
             else if (action === 'login-auto') await startLogin({ forceCodeFlow: false });
             else if (action === 'logout') await logoutAcp();

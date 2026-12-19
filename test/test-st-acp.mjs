@@ -419,6 +419,13 @@ try {
         })).json();
         assert.equal(saved.proxyProtocol, 'socks5');
         assert.doesNotMatch(JSON.stringify(saved), /private123/);
+        assert.equal(saved.proxyEnabled, true);
+        const off = await (await fetch(baseUrl + '/api/plugins/antigravity-acp/proxy', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: false })
+        })).json();
+        assert.equal(off.proxyProtocol, 'socks5');
+        assert.equal(off.proxyEnabled, false);
 
         const step1 = await (await fetch(`${baseUrl}/api/plugins/antigravity-acp/auth/login`, {
             method: 'POST',
@@ -2181,6 +2188,20 @@ await checkAsync('登录前隔离清理、并发互斥、代理持久化及错�
         assert.doesNotMatch(JSON.stringify(result), /private123/);
         assert.doesNotMatch(sanitizeLogText(secret), /private123/);
         assert.equal(new AcpRuntimeBridge(opts)._buildChildEnv().HTTPS_PROXY, secret);
+        assert.equal(result.proxyEnabled, true);
+        await assert.rejects(bridge.setProxy(undefined, 'false'), { statusCode: 400 });
+        const off = await bridge.setProxy(undefined, false);
+        assert.equal(off.proxyEnabled, false);
+        assert.equal(off.proxyProtocol, 'socks5');
+        assert.doesNotMatch(JSON.stringify(off), /private123/);
+        const restarted = new AcpRuntimeBridge(opts);
+        assert.equal(restarted.proxy.enabled, false);
+        assert.equal(restarted._buildChildEnv().HTTPS_PROXY, '');
+        await restarted.setProxy(undefined, true);
+        assert.equal(restarted._buildChildEnv().HTTPS_PROXY, secret);
+        await bridge.setProxy(undefined, true);
+        // 此处只测清理，实际代理握手由 test-acp-routing.mjs 覆盖。
+        bridge.proxy.requireTunnel = async () => {};
         await fs.writeFile(path.join(root, 'chats.json'), 'keep');
         await bridge.ensureWorkspaceDir();
         const markers = ['acp-home/credential', 'acp-workspace/acp-runtime.log', 'acp-sessions.json', 'acp-usage-ledger.json'];

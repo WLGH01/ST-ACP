@@ -455,20 +455,20 @@ export class AcpRuntimeBridge {
     _assertIdle() {
         if (this.disposed || this._startingLogin || this._completingLogin || this._changingAccount || this.pendingLogin ||
             this._pendingTurns || this.activeTurnsById.size || this.initPromise || this._probePromise ||
-            this._quotaPromise || this.pendingRequests.size) {
+            this.proxy.checking || this._quotaPromise || this.pendingRequests.size) {
             throw Object.assign(new Error('ACP 正在运行任务或等待授权，请先完成或取消后重试'), { statusCode: 409 });
         }
     }
 
-    async setProxy(raw) {
+    async setProxy(raw, enabled) {
         this._assertIdle();
         this._changingAccount = true;
         try {
-            this.proxy.save(raw);
+            this.proxy.save(raw, enabled);
             this._cleanupProcessState(new Error('已更新 ACP 代理'));
             this._invalidateQuota();
             await this._waitForRetiring();
-            return { ok: true, proxyProtocol: this.proxy.protocol };
+            return { ok: true, proxyProtocol: this.proxy.protocol, proxyEnabled: this.proxy.enabled };
         } finally {
             this._changingAccount = false;
         }
@@ -519,6 +519,8 @@ export class AcpRuntimeBridge {
             if (!options.forceCodeFlow && this.authMethods.length && !this.authMethods.some(m => m.id === method)) {
                 throw Object.assign(new Error('不支持的官方认证方式'), { statusCode: 400 });
             }
+            // 代理异常时保留旧登录，禁止启动凭据交换或直连。
+            if (this.proxy.enabled) await this.proxy.requireTunnel();
             if (this.managedAccount) await this._resetBeforeLogin();
             return await this._authenticate(options);
         } finally {
@@ -536,6 +538,10 @@ export class AcpRuntimeBridge {
         if (this._changingAccount || this.pendingLogin || (this._startingLogin && !login && !this._loginProbe)) throw new Error('正在切换 ACP 账号或代理');
         this.lastActivityAt = Date.now();
         if (this.disposed) throw new Error('ACP Runtime 已关闭');
+        if (this.proxy.enabled && !login) {
+            try { await this.proxy.requireTunnel(); }
+            catch (error) { this._invalidateQuota(); throw error; }
+        }
         if (this.initialized && this.isProcessAlive()) return;
         if (this.initPromise) return this.initPromise;
 
@@ -1052,6 +1058,8 @@ export class AcpRuntimeBridge {
             return this.cachedQuota;
         }
         if (this._quotaPromise) return this._quotaPromise;
+        if (this.proxy.enabled) await this.proxy.requireTunnel();
+        if (this._quotaPromise) return this._quotaPromise;
         const request = new Promise((resolve) => {
             execFile(this.binary, ['usage', '--json'], { timeout: 6000, cwd: this.workspaceDir, env: this._buildChildEnv(), windowsHide: true }, (error, stdout) => {
                 if (this._quotaPromise !== request || error || !stdout) return resolve(null);
@@ -1341,7 +1349,8 @@ export class AcpRuntimeBridge {
         if (!cleaned) {
             throw Object.assign(new Error('请先粘贴 Google 授权页面返回的授权码或完整回调 URL'), { statusCode: 400 });
         }
-        if (!pending.child?.stdin?.writable) {
+        if (this.proxy.enabled) await this.proxy.requireTunnel();
+        if (this.pendingLogin !== pending || !pending.child?.stdin?.writable) {
             this.cancelInteractiveLogin();
             throw Object.assign(new Error('官方登录进程已结束，请重新点击「登录 Google Antigravity」'), { statusCode: 400 });
         }

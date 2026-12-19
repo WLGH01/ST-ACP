@@ -113,8 +113,50 @@ try {
             assert.equal(bridge.cachedQuota, null);
             await assert.rejects(bridge.completeInteractiveLogin({codeOrUrl:'test'}), {statusCode:400});
             await bridge.completeInteractiveLogin({loginSessionId:step.loginSessionId,codeOrUrl:'test'});
-            assert.deepEqual(hits, ['login.invalid','chat.invalid','quota.invalid','code.invalid']);
+            assert.ok(hits.includes('oauth2.googleapis.com'));
+            assert.deepEqual(hits.filter(host => host.endsWith('.invalid')), ['login.invalid','chat.invalid','quota.invalid','code.invalid']);
             console.log(protocol, hits.join(' '), 'OK');
+        } finally { server.close(); }
+        const unavailable = {code: 'ACP_PROXY_UNAVAILABLE'};
+        await assert.rejects(bridge.authenticate({forceCodeFlow:true}), unavailable);
+        await assert.rejects(bridge.runChatTurn({model:'test',messages:[{role:'user',content:'blocked'}]}), unavailable);
+        await assert.rejects(bridge._probeQuotaSummary({force:true}), unavailable);
+        assert.equal(bridge.proxy.enabled, true);
+        assert.equal(new AcpRuntimeBridge(options).proxy.enabled, true);
+        console.log(protocol, 'unavailable proxy blocks login, chat and quota OK');
+    }
+    // Refused credentials must not disable the proxy or launch the CLI.
+    for (const protocol of ['http', 'socks5']) {
+        const server = net.createServer(socket => {
+            socket.once('data', data => {
+                if (protocol === 'http') {
+                    assert.ok(data.toString().includes('Proxy-Authorization: Basic ' + Buffer.from('alice:p@ss').toString('base64')));
+                    socket.end('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n');
+                } else {
+                    assert.deepEqual([...data], [5,1,2]);
+                    socket.write(Buffer.from([5,2]));
+                    socket.once('data', packet => {
+                        assert.equal(packet.subarray(2,7).toString(), 'alice');
+                        assert.equal(packet.subarray(8).toString(), 'p@ss');
+                        socket.end(Buffer.from([1,1]));
+                    });
+                }
+            });
+        });
+        server.listen(0, '127.0.0.1');
+        await once(server, 'listening');
+        try {
+            const url = protocol + '://alice:p%40ss@127.0.0.1:' + server.address().port;
+            await bridge.setProxy(url);
+            await bridge.setProxy(undefined, false);
+            const reload = new AcpRuntimeBridge(options);
+            assert.equal(reload.proxy.enabled, false);
+            await reload.setProxy(undefined, true);
+            assert.equal(reload._buildChildEnv().HTTPS_PROXY, url);
+            await assert.rejects(reload.authenticate(), {code:'ACP_PROXY_UNAVAILABLE'});
+            assert.equal(reload.child, null);
+            assert.equal(reload.proxy.enabled, true);
+            console.log(protocol, 'credential retention and authentication refusal OK');
         } finally { server.close(); }
     }
     fs.writeFileSync(path.join(dataDir,'acp-reset.pending'),'');

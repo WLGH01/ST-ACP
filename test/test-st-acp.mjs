@@ -30,7 +30,7 @@ import {
     planAcpTurn,
     resolveTurnUsage
 } from '../server-plugin/acp-message-adapter.mjs';
-import { AcpRuntimeBridge, normalizeQuotaFraction } from '../server-plugin/acp-runtime.mjs';
+import { AcpRuntimeBridge, sanitizeLogText, normalizeQuotaFraction } from '../server-plugin/acp-runtime.mjs';
 import { AcpUsageLedger } from '../server-plugin/acp-usage-ledger.mjs';
 import {
     ACP_SENTINEL_URL,
@@ -413,6 +413,12 @@ try {
         const s0 = await (await fetch(`${baseUrl}/api/plugins/antigravity-acp/status?quota=0`)).json();
         assert.equal(s0.status, 'unauthenticated');
         assert.equal(s0.authenticated, false);
+        const saved = await (await fetch(baseUrl + '/api/plugins/antigravity-acp/proxy', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ proxy: 'socks5://u:private123@localhost:1080' })
+        })).json();
+        assert.equal(saved.proxyProtocol, 'socks5');
+        assert.doesNotMatch(JSON.stringify(saved), /private123/);
 
         const step1 = await (await fetch(`${baseUrl}/api/plugins/antigravity-acp/auth/login`, {
             method: 'POST',
@@ -430,7 +436,8 @@ try {
         assert.equal(step2.ok, true);
         assert.equal(step2.status.authenticated, true);
         assert.equal(step2.status.tier.name, 'Google AI Pro');
-        assert.equal(step2.status.quotaSource, 'agy-usage-cli');
+        assert.equal(step2.status.quota, null);
+        assert.doesNotMatch(sanitizeLogText('switch alice@example.org to user%40example.org accountId=secret loginSessionId=secret 4/secret https://accounts.google.com/auth?state=secret'), /alice|example|secret/);
     });
 
     await checkAsync('多用户按 handle 严格隔离（user-b 未登录不受 default-user 影响）', async () => {
@@ -439,18 +446,21 @@ try {
         })).json();
         assert.equal(sb.status, 'unauthenticated');
         assert.equal(sb.authenticated, false);
+        assert.equal(sb.proxyProtocol, '');
     });
 
     await checkAsync('额度查询命中 60s TTL 缓存，forceQuota=1 才重新拉起 CLI', async () => {
-        const before = Number(await fs.readFile(usageCounterFile, 'utf8'));
+        assert.equal(await fs.readFile(usageCounterFile, 'utf8'), '0');
         const s1 = await (await fetch(`${baseUrl}/api/plugins/antigravity-acp/status?quota=1`)).json();
         assert.equal(s1.quota[0].buckets[0].remainingFraction, 0.85);
+        assert.equal(s1.quotaSource, 'agy-usage-cli');
+        await fetch(`${baseUrl}/api/plugins/antigravity-acp/status?quota=1`);
         const afterCached = Number(await fs.readFile(usageCounterFile, 'utf8'));
-        assert.equal(afterCached, before, 'TTL 有效期内不应重复执行 agy usage --json');
+        assert.equal(afterCached, 1, 'TTL 有效期内不应重复执行 agy usage --json');
 
         await fetch(`${baseUrl}/api/plugins/antigravity-acp/status?quota=1&forceQuota=1`);
         const afterForced = Number(await fs.readFile(usageCounterFile, 'utf8'));
-        assert.equal(afterForced, before + 1, 'forceQuota=1 应强制刷新额度');
+        assert.equal(afterForced, 2, 'forceQuota=1 应强制刷新额度');
     });
 
     console.log('\n[3] SillyTavern 前端透明 fetch 拦截器兼容测试');
@@ -2153,6 +2163,56 @@ rl.on('line', (line) => {
     await new Promise((resolve) => server.close(resolve));
     await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
+
+
+// 两次登录之间不得复用 agy 数据，也不得删除普通聊天、代理或其他用户的目录。
+await checkAsync('登录前隔离清理、并发互斥、代理持久化及错误路径保护', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'acp-account-test-'));
+    const homeDir = path.join(root, 'acp-home');
+    const workspaceDir = path.join(root, 'acp-workspace');
+    const opts = { dataDir: root, homeDir, workspaceDir, managedAccount: true };
+    const bridge = new AcpRuntimeBridge(opts);
+    try {
+        const secret = 'socks5://tester:private123@localhost:1080';
+        await assert.rejects(bridge.setProxy('ftp://example.org:80'), { statusCode: 400 });
+        await assert.rejects(bridge.setProxy('http://x:8080/bad'), { statusCode: 400 });
+        const result = await bridge.setProxy(secret);
+        assert.equal(result.proxyProtocol, 'socks5');
+        assert.doesNotMatch(JSON.stringify(result), /private123/);
+        assert.doesNotMatch(sanitizeLogText(secret), /private123/);
+        assert.equal(new AcpRuntimeBridge(opts)._buildChildEnv().HTTPS_PROXY, secret);
+        await fs.writeFile(path.join(root, 'chats.json'), 'keep');
+        await bridge.ensureWorkspaceDir();
+        const markers = ['acp-home/credential', 'acp-workspace/acp-runtime.log', 'acp-sessions.json', 'acp-usage-ledger.json'];
+        for (const item of markers) await fs.writeFile(path.join(root, item), 'old');
+        bridge.sessions.set('old', { sessionId: 'old' });
+        bridge.cachedQuota = [{ name: 'previous' }];
+        bridge._authenticate = async () => {
+            for (const item of markers) await assert.rejects(fs.stat(path.join(root, item)), { code: 'ENOENT' });
+            assert.equal(bridge.sessions.size, 0);
+            assert.equal(bridge.cachedQuota, null);
+            assert.equal(bridge._buildChildEnv().https_proxy, secret);
+            assert.equal(await fs.readFile(path.join(root, 'chats.json'), 'utf8'), 'keep');
+            return true;
+        };
+        bridge._pendingTurns = 1;
+        await assert.rejects(bridge.authenticate(), { statusCode: 409 });
+        bridge._pendingTurns = 0;
+        const login = bridge.authenticate();
+        await assert.rejects(bridge.authenticate(), { statusCode: 409 });
+        assert.equal(await login, true);
+        await bridge.setProxy('http://localhost:8080');
+        assert.equal(bridge._buildChildEnv().HTTP_PROXY, 'http://localhost:8080');
+        await bridge.setProxy('');
+        assert.equal(new AcpRuntimeBridge(opts).proxy.protocol, '');
+        bridge.homeDir = root;
+        await assert.rejects(bridge.authenticate(), { statusCode: 503 });
+        assert.equal(await fs.readFile(path.join(root, 'chats.json'), 'utf8'), 'keep');
+    } finally {
+        await bridge.dispose();
+        await fs.rm(root, { recursive: true, force: true });
+    }
+});
 
 console.log(`\n结果: ${failed ? '失败' : '通过'} — ${passed}/${passed + failed} 项断言`);
 process.exit(failed ? 1 : 0);

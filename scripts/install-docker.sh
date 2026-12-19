@@ -19,7 +19,7 @@
 
 set -euo pipefail
 
-UPGRADE_AGY="${UPGRADE_AGY:-0}"
+UPGRADE_AGY="${UPGRADE_AGY:-1}"
 POSITIONAL_ARGS=()
 
 print_usage() {
@@ -27,7 +27,7 @@ print_usage() {
 用法: bash scripts/install-docker.sh [--upgrade-agy] [ST_CONFIG_ROOT] [CONTAINER_NAME]
 
 选项:
-  --upgrade-agy, -u   强制升级已存在的官方 agy CLI 到最新版本（也可通过环境变量 UPGRADE_AGY=1 开启）
+  --upgrade-agy, -u   强制升级已存在的官方 agy CLI 到最新版本（默认开启，UPGRADE_AGY=0 可跳过）
   --help, -h          显示本帮助信息
 
 参数:
@@ -93,7 +93,7 @@ mkdir -p "${AGY_BIN_DIR}" "${DATA_ACP_DIR}/users"
 if [ ! -x "${AGY_BIN_DIR}/agy" ]; then
     install_agy_via_alpine
 elif [ "${UPGRADE_AGY}" = "1" ]; then
-    echo "    检测到 --upgrade-agy，开始升级 ${AGY_BIN_DIR}/agy..."
+    echo "    开始升级 ${AGY_BIN_DIR}/agy..."
     if container_running; then
         CURRENT_VER="$(docker exec "${CONTAINER_NAME}" /home/node/app/data/_acp/bin/agy --version 2>/dev/null || true)"
         if [ -n "${CURRENT_VER}" ]; then
@@ -118,6 +118,7 @@ echo "==> [2/4] 安装服务端插件与前端扩展"
 mkdir -p "${PLUGIN_DST}" "${EXT_DST}"
 cp -f "${REPO_ROOT}/server-plugin/package.json" "${PLUGIN_DST}/"
 cp -f "${REPO_ROOT}/server-plugin/index.mjs" "${PLUGIN_DST}/"
+cp -f "${REPO_ROOT}/server-plugin/acp-account.mjs" "${PLUGIN_DST}/"
 cp -f "${REPO_ROOT}/server-plugin/acp-runtime.mjs" "${PLUGIN_DST}/"
 cp -f "${REPO_ROOT}/server-plugin/acp-message-adapter.mjs" "${PLUGIN_DST}/"
 cp -f "${REPO_ROOT}/server-plugin/acp-turn-summary.mjs" "${PLUGIN_DST}/"

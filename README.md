@@ -58,6 +58,7 @@ ST-ACP/
 ├── server-plugin/          # 复制到 SillyTavern 的 plugins/antigravity-acp/
 │   ├── package.json
 │   ├── index.mjs
+│   ├── acp-account.mjs
 │   ├── acp-runtime.mjs
 │   ├── acp-turn-summary.mjs
 │   └── acp-message-adapter.mjs
@@ -89,7 +90,7 @@ bash /tmp/ST-ACP/scripts/install-docker.sh /mnt/user/appdata/STConfig SillyTaver
 3. 开启 `Config/config.yaml` 的 `enableServerPlugins: true`（自动备份原文件）；
 4. 重启 `SillyTavern` 容器。
 
-如需同时升级已安装的官方 `agy` CLI（例如升级到最新版本），加上 `--upgrade-agy` 参数即可：
+安装脚本默认升级官方 `agy` CLI。设置 `UPGRADE_AGY=0` 可保留已安装版本。仍支持显式指定升级参数。
 
 ```bash
 bash /tmp/ST-ACP/scripts/install-docker.sh --upgrade-agy /mnt/user/appdata/STConfig SillyTavern
@@ -111,3 +112,11 @@ bash /tmp/ST-ACP/scripts/install-docker.sh --upgrade-agy /mnt/user/appdata/STCon
 ```bash
 node test/test-st-acp.mjs
 ```
+
+## 登录与代理
+
+每次点击登录都会先清空当前用户的 agy 专属 HOME、工作目录、会话、诊断记录和用量账本。取消授权也不会恢复旧数据。普通聊天、提示词配置和手动配置的代理保留。生成或授权进行中时，请先完成或取消当前操作。单独换新会话不会清空账号目录。
+
+在登录区输入 `http://host:8080` 或 `socks5://user:password@host:1080`，保存后下一次 agy 连接生效。用户名和密码中的特殊字符需按 URL 编码。代理由服务端容器访问，容器里的 localhost 指容器自身。清除后恢复继承服务环境。浏览器打开 Google 授权页时仍走浏览器自己的网络设置。
+
+代理地址以明文保存在服务端当前用户目录的 `acp-proxy.json`，Unix 文件权限为 0600。请使用 HTTPS 或受信任的本地连接并保护数据卷与备份。接口只返回协议名称。手动查额度只调用官方 `agy usage --json`，无结果时不改用其他接口。

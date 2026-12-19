@@ -80,12 +80,14 @@ const createUserAcpPool = ({
 
         const bridgeOptions = {
             dataDir: userDir,
+            managedAccount: true,
+            usageLedger: getOrCreateLedger(handle),
             homeDir,
             workspaceDir,
             binaryCandidates: [persistentBin],
             probeCooldownMs: PROBE_COOLDOWN_MS,
             quotaCacheTtlMs: QUOTA_CACHE_TTL_MS,
-            log: (...args) => log(`[ST-ACP:${handle}]`, ...args)
+            log: (...args) => log('[ST-ACP]', ...args)
         };
         bridge = typeof bridgeFactory === 'function'
             ? bridgeFactory(bridgeOptions, handle)
@@ -244,6 +246,14 @@ export async function init(router, options = {}) {
         }
     });
 
+    router.post('/proxy', async (req, res) => {
+        try {
+            return res.status(200).json(await getBridge(req).setProxy(req.body?.proxy));
+        } catch (error) {
+            return res.status(error.statusCode || 500).json({ ok: false, error: error.statusCode ? error.message : '代理配置保存失败' });
+        }
+    });
+
     router.get('/status', async (req, res) => {
         try {
             const bridge = getBridge(req);
@@ -252,7 +262,7 @@ export async function init(router, options = {}) {
             const forceQuota = refreshModels || req.query?.forceQuota === '1';
             const status = await bridge.getStatus({ includeQuota, refreshModels, forceQuota });
             res.set('Cache-Control', 'no-store');
-            return res.status(200).json({ ...status, pluginVersion: '1.0.0', mode: 'st-local' });
+            return res.status(200).json({ ...status, proxyProtocol: bridge.proxy.protocol, pluginVersion: '1.0.0', mode: 'st-local' });
         } catch (error) {
             return res.status(error?.statusCode || 502).json({
                 ok: false,

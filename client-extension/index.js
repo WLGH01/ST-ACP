@@ -77,6 +77,7 @@ const state = {
     modelsCount: 0,
     activeSessions: 0,
     quota: null,
+    proxyProtocol: '',
     quotaCachedAt: 0,
     error: '',
     lastSessionId: '',
@@ -360,6 +361,7 @@ const clearPendingLogin = () => {
 
 const applyStatusPayload = (payload) => {
     if (!payload || typeof payload !== 'object') return;
+    if (payload.proxyProtocol !== undefined) state.proxyProtocol = payload.proxyProtocol;
     state.status = String(payload.status || (payload.authenticated ? 'ready' : 'error'));
     state.installed = Boolean(payload.installed);
     state.authenticated = Boolean(payload.authenticated);
@@ -444,6 +446,7 @@ const startLogin = async ({ forceCodeFlow = false } = {}) => {
     state.authBusy = true;
     state.error = '';
     clearPendingLogin();
+    Object.assign(state, { authenticated: false, tierName: '', quota: null, quotaCachedAt: 0, activeSessions: 0, lastUsage: null, lastSessionId: '', lastTurnAt: 0 });
     renderAllPanels();
     try {
         const result = await apiRequest('/auth/login', {
@@ -453,7 +456,11 @@ const startLogin = async ({ forceCodeFlow = false } = {}) => {
                 forceCodeFlow: Boolean(forceCodeFlow)
             }
         });
-        if (result?.status) applyStatusPayload(result.status);
+        if (result?.status) {
+            state.quota = null;
+            state.quotaCachedAt = 0;
+            applyStatusPayload(result.status);
+        }
         if (result?.needsCodeInput && result?.authUrl) {
             state.pendingAuthUrl = String(result.authUrl);
             state.pendingLoginSessionId = String(result.loginSessionId || '');
@@ -496,7 +503,11 @@ const completeLogin = async (codeOrUrl) => {
                 codeOrUrl: cleaned
             }
         });
-        if (result?.status) applyStatusPayload(result.status);
+        if (result?.status) {
+            state.quota = null;
+            state.quotaCachedAt = 0;
+            applyStatusPayload(result.status);
+        }
         if (result?.ok) {
             clearPendingLogin();
             notify('success', 'Google Antigravity 授权成功！正在自动刷新酒馆可用模型...');
@@ -532,6 +543,7 @@ const logoutAcp = async () => {
         state.status = 'unauthenticated';
         state.tierName = '';
         state.quota = null;
+        state.quotaCachedAt = 0;
         state.modelsCount = 0;
         state.activeSessions = 0;
         state.lastSessionId = '';
@@ -1589,9 +1601,17 @@ const renderConsoleSettingsTabHtml = () => {
             </div>
             ${state.error ? `<div class="st-acp-error-box">${escapeHtml(state.error)}</div>` : ''}
             <div class="st-acp-actions">
+                <label>agy 代理 · ${state.proxyProtocol === 'http' ? 'HTTP' : state.proxyProtocol === 'socks5' ? 'SOCKS5' : '跟随系统'}
+                    <input class="text_pole" type="password" autocomplete="new-password" data-acp-proxy placeholder="http://主机:端口 或 socks5://用户:密码@主机:端口">
+                </label>
+                <button type="button" class="menu_button" data-acp-action="save-proxy">保存代理</button>
+                <button type="button" class="menu_button" data-acp-action="clear-proxy">清除代理</button>
+            </div>
+            <p>登录前将清除当前用户的 agy 凭据、会话和用量记录，取消登录也无法恢复。普通聊天和代理设置保留。</p>
+            <div class="st-acp-actions">
                 <select class="text_pole" data-acp-select="auth-method">${authOptionsHtml}</select>
                 <div class="menu_button" data-acp-action="login-code"><i class="fa-solid fa-key"></i> ${state.authenticated ? '重新授权' : '授权码登录'}</div>
-                <div class="menu_button" data-acp-action="login-auto">${state.authenticated ? '验证授权' : '直接登录'}</div>
+                <div class="menu_button" data-acp-action="login-auto">${state.authenticated ? '清理并重新登录' : '直接登录'}</div>
                 ${state.authenticated ? `<div class="menu_button" data-acp-action="logout"><i class="fa-solid fa-right-from-bracket"></i> 退出</div>` : ''}
             </div>
             ${renderLoginBoxHtml()}
@@ -2099,6 +2119,19 @@ const bindCardEvents = (container) => {
                 state.lastTurnAt = 0;
                 state.keepAlivePending = false;
                 renderAllPanels({ forceConsole: true });
+            } else if (action === 'save-proxy' || action === 'clear-proxy') {
+                const input = container.querySelector('[data-acp-proxy]');
+                const proxy = action === 'clear-proxy' ? '' : input?.value.trim();
+                if (!proxy && action === 'save-proxy') return notify('warning', '请填写代理地址');
+                try {
+                    const result = await apiRequest('/proxy', { method: 'POST', body: { proxy } });
+                    state.proxyProtocol = result.proxyProtocol;
+                    if (input) input.value = '';
+                    notify('success', proxy ? '已保存代理，下次连接生效' : '已恢复系统代理设置');
+                    renderAllPanels({ forceConsole: true });
+                } catch (error) {
+                    notify('error', error.message || '代理保存失败');
+                }
             } else if (action === 'login-code') await startLogin({ forceCodeFlow: true });
             else if (action === 'login-auto') await startLogin({ forceCodeFlow: false });
             else if (action === 'logout') await logoutAcp();

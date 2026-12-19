@@ -353,6 +353,16 @@ const apiRequest = async (subPath, { method = 'GET', body = undefined } = {}) =>
     return data || {};
 };
 
+let accountEpoch = 0;
+const clearAccountView = () => {
+    accountEpoch++;
+    Object.assign(state, {
+        authenticated: false, status: 'unauthenticated', tierName: '', quota: null, quotaCachedAt: 0,
+        models: [], modelsCount: 0, activeSessions: 0, lastSessionId: '', lastSessionReused: false,
+        lastUsage: null, lastContextUsage: null, lastChunkCount: 0, lastTurnAt: 0, usageDashboard: null,
+        usageError: '', diagnostics: [], keepAlivePending: false, needsSessionRefresh: false, nextTailPending: false
+    });
+};
 const clearPendingLogin = () => {
     state.pendingAuthUrl = '';
     state.pendingLoginSessionId = '';
@@ -390,7 +400,9 @@ const refreshStatus = async ({ includeQuota = false, refresh = false, silent = f
     renderAllPanels();
     try {
         const query = `?quota=${includeQuota ? '1' : '0'}${refresh ? '&refresh=1&forceQuota=1' : ''}`;
+        const epoch = accountEpoch;
         const payload = await apiRequest(`/status${query}`);
+        if (epoch !== accountEpoch) return null;
         if (includeQuota && !payload.quota) {
             state.quota = null;
             state.quotaCachedAt = 0;
@@ -446,7 +458,7 @@ const startLogin = async ({ forceCodeFlow = false } = {}) => {
     state.authBusy = true;
     state.error = '';
     clearPendingLogin();
-    Object.assign(state, { authenticated: false, tierName: '', quota: null, quotaCachedAt: 0, activeSessions: 0, lastUsage: null, lastSessionId: '', lastTurnAt: 0 });
+    clearAccountView();
     renderAllPanels();
     try {
         const result = await apiRequest('/auth/login', {
@@ -539,18 +551,7 @@ const logoutAcp = async () => {
     try {
         await apiRequest('/auth/logout', { method: 'POST', body: {} });
         clearPendingLogin();
-        state.authenticated = false;
-        state.status = 'unauthenticated';
-        state.tierName = '';
-        state.quota = null;
-        state.quotaCachedAt = 0;
-        state.modelsCount = 0;
-        state.activeSessions = 0;
-        state.lastSessionId = '';
-        state.lastSessionReused = false;
-        state.lastUsage = null;
-        state.lastContextUsage = null;
-        state.lastChunkCount = 0;
+        clearAccountView();
         state.error = '已退出登录，请重新授权';
         notify('success', '已退出 Google Antigravity 登录');
     } catch (error) {
@@ -980,7 +981,9 @@ const refreshUsageDashboard = async ({ silent = false } = {}) => {
     if (!silent) state.usageError = '';
     if (state.consoleOpen) renderConsoleModal({ force: true });
     try {
+        const epoch = accountEpoch;
         const res = await apiRequest(`/usage?period=${encodeURIComponent(state.usagePeriod)}&limit=60`);
+        if (epoch !== accountEpoch) return null;
         state.usageDashboard = res;
         state.usageError = '';
         return res;
@@ -1239,7 +1242,9 @@ const utf8ByteLen = (str) => {
 
 const refreshModelsList = async () => {
     try {
+        const epoch = accountEpoch;
         const res = await apiRequest('/models');
+        if (epoch !== accountEpoch) return null;
         if (Array.isArray(res?.models)) {
             state.models = res.models;
             state.modelsCount = res.models.length;
@@ -1250,7 +1255,9 @@ const refreshModelsList = async () => {
 const refreshSessionInfo = async () => {
     try {
         const key = getCurrentConversationKey();
+        const epoch = accountEpoch;
         const res = await apiRequest(`/session-info?chatKey=${encodeURIComponent(key)}`);
+        if (epoch !== accountEpoch) return null;
         if (key !== getCurrentConversationKey()) return;
         if (res?.ok) {
             state.lastSessionId = String(res.sessionId || '');
@@ -1354,7 +1361,9 @@ const toggleNextTailPending = async () => {
 const refreshDiagnostics = async ({ silent = false } = {}) => {
     state.diagnosticsLoading = true;
     try {
+        const epoch = accountEpoch;
         const res = await apiRequest('/diagnostics?limit=120');
+        if (epoch !== accountEpoch) return null;
         if (res?.ok && Array.isArray(res.logs)) {
             state.diagnostics = res.logs;
         }

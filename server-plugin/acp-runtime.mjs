@@ -235,6 +235,8 @@ export class AcpRuntimeBridge {
         this.dataDir = options.dataDir || os.tmpdir();
         this.homeDir = options.homeDir ? path.resolve(options.homeDir) : '';
         this.proxy = new AcpProxy(this.dataDir);
+        this._resetMarker = path.resolve(this.dataDir, 'acp-reset.pending');
+        this._retiring = new Set();
         this.managedAccount = options.managedAccount === true;
         this.usageLedger = options.usageLedger;
         this.workspaceDir = options.workspaceDir || path.join(this.dataDir, 'acp-workspace');
@@ -406,6 +408,7 @@ export class AcpRuntimeBridge {
         await fs.writeFile(hooksPath, JSON.stringify(mergedHooks, null, 2) + '\n', 'utf8');
 
         if (this.homeDir) {
+            await fs.mkdir(path.join(this.homeDir, '.tmp'), { recursive: true, mode: 0o700 });
             await fs.mkdir(path.join(this.homeDir, '.gemini'), { recursive: true, mode: 0o700 });
             await fs.mkdir(path.join(this.homeDir, '.config'), { recursive: true, mode: 0o700 });
             await fs.mkdir(path.join(this.homeDir, '.local', 'share'), { recursive: true, mode: 0o700 });
@@ -415,9 +418,17 @@ export class AcpRuntimeBridge {
 
     _buildChildEnv() {
         if (!this.homeDir) return { ...process.env, ...this.proxy.env() };
+        const temp = path.join(this.homeDir, '.tmp');
+        const env = { ...process.env };
+        if (this.managedAccount) {
+            for (const key of Object.keys(env)) {
+                if (/^(?:GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_API_KEY|GEMINI_API_KEY|GOOGLE_GEMINI_BASE_URL|CLOUDSDK_CONFIG|GEMINI_CLI_HOME|GOOGLE_CLOUD_ACCESS_TOKEN)$/i.test(key)) delete env[key];
+            }
+        }
         return {
-            ...process.env,
+            ...env,
             ...this.proxy.env(),
+            TMPDIR: temp, TMP: temp, TEMP: temp,
             XDG_CACHE_HOME: path.join(this.homeDir, '.cache'),
             XDG_STATE_HOME: path.join(this.homeDir, '.local', 'state'),
             HOME: this.homeDir,
@@ -431,8 +442,18 @@ export class AcpRuntimeBridge {
         return Boolean(this.child && this.child.exitCode === null && !this.child.killed);
     }
 
+    _trackRetiring(child) {
+        if (!child?.pid || child.exitCode !== null || child.signalCode != null) return;
+        this._retiring.add(child);
+        child.once('exit', () => this._retiring.delete(child));
+    }
+
+    async _waitForRetiring() {
+        await Promise.all([...this._retiring].map(waitForExit));
+    }
+
     _assertIdle() {
-        if (this.disposed || this._startingLogin || this._changingAccount || this.pendingLogin ||
+        if (this.disposed || this._startingLogin || this._completingLogin || this._changingAccount || this.pendingLogin ||
             this._pendingTurns || this.activeTurnsById.size || this.initPromise || this._probePromise ||
             this._quotaPromise || this.pendingRequests.size) {
             throw Object.assign(new Error('ACP 正在运行任务或等待授权，请先完成或取消后重试'), { statusCode: 409 });
@@ -444,10 +465,9 @@ export class AcpRuntimeBridge {
         this._changingAccount = true;
         try {
             this.proxy.save(raw);
-            const old = this.child;
             this._cleanupProcessState(new Error('已更新 ACP 代理'));
             this._invalidateQuota();
-            await waitForExit(old);
+            await this._waitForRetiring();
             return { ok: true, proxyProtocol: this.proxy.protocol };
         } finally {
             this._changingAccount = false;
@@ -457,13 +477,10 @@ export class AcpRuntimeBridge {
     async _resetBeforeLogin() {
         this._changingAccount = true;
         try {
-            const old = this.child || this._stoppingChild;
-            this._stoppingChild = old;
+            await fs.mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+            await fs.writeFile(this._resetMarker, '', { flag: 'a', mode: 0o600 });
             this._cleanupProcessState(new Error('重新登录 ACP'));
-            await waitForExit(old);
-            await waitForExit(this._cancelledLoginChild);
-            this._cancelledLoginChild = null;
-            this._stoppingChild = null;
+            await this._waitForRetiring();
             this.sessions.clear();
             this.stdoutBuffer = '';
             this.cachedModels = [];
@@ -483,6 +500,7 @@ export class AcpRuntimeBridge {
             await this.usageLedger?.clear();
             await cleanAccountDirs(this.dataDir, this.homeDir, this.workspaceDir);
             await this.ensureWorkspaceDir();
+            await fs.unlink(this._resetMarker);
         } catch {
             throw Object.assign(new Error('旧账号数据未清理完成，已停止登录，请检查 ACP 目录或进程'), { statusCode: 503 });
         } finally {
@@ -514,6 +532,7 @@ export class AcpRuntimeBridge {
     }
 
     async ensureConnected({ login = false } = {}) {
+        if (this.managedAccount && fsSync.existsSync(this._resetMarker)) throw new Error('旧账号清理未完成，请重新登录');
         if (this._changingAccount || this.pendingLogin || (this._startingLogin && !login && !this._loginProbe)) throw new Error('正在切换 ACP 账号或代理');
         this.lastActivityAt = Date.now();
         if (this.disposed) throw new Error('ACP Runtime 已关闭');
@@ -521,8 +540,9 @@ export class AcpRuntimeBridge {
         if (this.initPromise) return this.initPromise;
 
         this.initPromise = (async () => {
-            await this.ensureWorkspaceDir();
             this._cleanupProcessState(new Error('重新初始化 ACP Runtime'));
+            await this._waitForRetiring();
+            await this.ensureWorkspaceDir();
 
             let child;
             const hasLogFlag = this.args.some(arg => arg === '--log-file' || arg === '--cli_log_file' || String(arg).startsWith('--log-file=') || String(arg).startsWith('--cli_log_file='));
@@ -618,6 +638,7 @@ export class AcpRuntimeBridge {
         if (this.child) {
             const old = this.child;
             this.child = null;
+            this._trackRetiring(old);
             try { old.kill('SIGTERM'); } catch { }
             const forceKillTimer = setTimeout(() => {
                 if (old.exitCode === null && old.signalCode == null) {
@@ -1024,14 +1045,15 @@ export class AcpRuntimeBridge {
     }
 
     async _probeQuotaSummary({ force = false } = {}) {
-        if (!this.enableUsageCli) return null;
+        if (!this.enableUsageCli || this._changingAccount || this._startingLogin || this.pendingLogin || this._completingLogin) return null;
+        if (this.managedAccount && fsSync.existsSync(this._resetMarker)) return null;
         const now = Date.now();
         if (!force && this.cachedQuota !== null && this.quotaCacheTtlMs > 0 && (now - this.lastQuotaAt < this.quotaCacheTtlMs)) {
             return this.cachedQuota;
         }
         if (this._quotaPromise) return this._quotaPromise;
         const request = new Promise((resolve) => {
-            execFile(this.binary, ['usage', '--json'], { timeout: 6000, env: this._buildChildEnv(), windowsHide: true }, (error, stdout) => {
+            execFile(this.binary, ['usage', '--json'], { timeout: 6000, cwd: this.workspaceDir, env: this._buildChildEnv(), windowsHide: true }, (error, stdout) => {
                 if (this._quotaPromise !== request || error || !stdout) return resolve(null);
                 try {
                     const parsed = JSON.parse(String(stdout).trim());
@@ -1183,7 +1205,7 @@ export class AcpRuntimeBridge {
         if (!pending) return false;
         this.pendingLogin = null;
         clearTimeout(pending.timer);
-        this._cancelledLoginChild = pending.child;
+        this._trackRetiring(pending.child);
         try { pending.child.kill(); } catch { }
         return true;
     }
@@ -1219,17 +1241,19 @@ export class AcpRuntimeBridge {
         const urlPromise = new Promise((resolve, reject) => {
             const startupTimer = setTimeout(() => {
                 if (!authUrl) {
+                    this._trackRetiring(child);
                     try { child.kill(); } catch { }
                     reject(new Error('启动官方 agy acp --login 超时，未获取到 Google 授权链接'));
                 }
             }, 15000);
 
             const inspectText = (chunk) => {
-                outputBuffer += chunk.toString('utf8');
                 if (authUrl) return;
+                outputBuffer += chunk.toString('utf8');
                 const match = outputBuffer.match(/https:\/\/accounts\.google\.com\/[^\s"'<>]+/i);
                 if (match) {
                     authUrl = match[0].trim();
+                    outputBuffer = '';
                     clearTimeout(startupTimer);
                     resolve(authUrl);
                 }
@@ -1295,12 +1319,22 @@ export class AcpRuntimeBridge {
         };
     }
 
-    async completeInteractiveLogin({ loginSessionId = '', codeOrUrl = '' } = {}) {
+    async completeInteractiveLogin(options = {}) {
+        if (this._completingLogin) throw Object.assign(new Error('正在提交授权'), { statusCode: 409 });
+        this._completingLogin = true;
+        try {
+            return await this._completeInteractiveLogin(options);
+        } finally {
+            this._completingLogin = false;
+        }
+    }
+
+    async _completeInteractiveLogin({ loginSessionId = '', codeOrUrl = '' } = {}) {
         const pending = this.pendingLogin;
         if (!pending) {
             throw Object.assign(new Error('没有进行中的官方授权流程，请重新点击「登录 Google Antigravity」'), { statusCode: 400 });
         }
-        if (loginSessionId && pending.id !== String(loginSessionId)) {
+        if (pending.id !== String(loginSessionId)) {
             throw Object.assign(new Error('授权会话已过期，请重新点击「登录 Google Antigravity」'), { statusCode: 400 });
         }
         const cleaned = String(codeOrUrl || '').replace(/[\r\n]+/g, '').trim();
@@ -1315,12 +1349,19 @@ export class AcpRuntimeBridge {
         pending.child.stdin.write(`${cleaned}\n`);
         try { pending.child.stdin.end(); } catch { }
 
-        const outcome = await Promise.race([
-            pending.exitPromise,
-            new Promise((_, reject) => setTimeout(() => reject(new Error('等待官方授权确认超时，请重试')), 30000))
-        ]);
-
-        this.cancelInteractiveLogin();
+        let timer;
+        let outcome;
+        try {
+            outcome = await Promise.race([
+                pending.exitPromise,
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(new Error('等待官方授权确认超时，请重试')), 30000);
+                })
+            ]);
+        } finally {
+            clearTimeout(timer);
+            if (this.pendingLogin === pending) this.cancelInteractiveLogin();
+        }
         if (outcome.code !== 0) {
             throw Object.assign(new Error('官方授权码校验失败，请重新获取授权链接并重试'), { statusCode: 401 });
         }
@@ -1379,6 +1420,7 @@ export class AcpRuntimeBridge {
     }
 
     async logout() {
+        this._assertIdle();
         await this.ensureConnected();
         for (const [, entry] of this.sessions.entries()) {
             if (!entry.needsResume) {
@@ -2242,6 +2284,7 @@ export class AcpRuntimeBridge {
             }
         }
         this._cleanupProcessState(new Error('ACP Runtime 已关闭'));
+        await this._waitForRetiring();
         this.sessions.clear();
     }
 }

@@ -61,6 +61,9 @@ export class AcpProxy {
         for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY']) {
             env[key] = env[key.toLowerCase()] = key === 'NO_PROXY' ? 'localhost,127.0.0.1,::1' : this.#value;
         }
+        // 清除父进程可能携带的额外代理例外，避免覆盖用户的显式配置。
+        env.no_grpc_proxy = env.NO_GRPC_PROXY = env.NO_PROXY;
+        env.grpc_proxy = env.GRPC_PROXY = this.#value;
         return env;
     }
 }
@@ -81,7 +84,10 @@ export async function cleanAccountDirs(dataDir, homeDir, workspaceDir) {
     for (const dir of [home, workspace]) {
         await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3 });
     }
-    for (const name of ['acp-sessions.json', 'acp-usage-ledger.json']) {
+    // 同时删除写入期间崩溃留下的临时文件，只匹配本应用使用的命名格式。
+    const accountFile = /^acp-(?:sessions|usage-ledger)\.json(?:\.(?:\d+(?:\.\d+)?|[a-f0-9-]{36})\.tmp)?$/i;
+    for (const name of await fs.promises.readdir(root)) {
+        if (!accountFile.test(name)) continue;
         await fs.promises.rm(path.join(root, name), { force: true });
     }
 }
